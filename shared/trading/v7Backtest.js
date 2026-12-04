@@ -47,6 +47,42 @@ export function resolveSettings({ costs = {}, risk = {} } = {}) {
 }
 
 /**
+ * A strategy's raw targets turned into weights the account will hold: negatives become 0,
+ * each coin is capped at maxPositionPct, the total is scaled to at most 1, and a coin
+ * stopped out (in `blocked`) stays at 0 until the strategy's own target for it is 0,
+ * which also unblocks it. Mutates `blocked`. Shared by backtests and deployments.
+ */
+export function targetWeights({ targets, traded, blocked, maxPositionPct = 1 }) {
+  const w = {};
+  let sum = 0;
+  for (const s of traded) {
+    const raw = Math.max(0, num(targets[s], 0));
+    if (raw === 0) blocked.delete(s);
+    w[s] = blocked.has(s) ? 0 : Math.min(maxPositionPct, raw);
+    sum += w[s];
+  }
+  if (sum > 1) for (const s of traded) w[s] /= sum;
+  return w;
+}
+
+/**
+ * Coins whose holding should change: a target of 0 with something held, or a target
+ * that differs from the current weight by at least minTradePct of equity. Sells first.
+ * @returns {{ symbol, w, diff }[]} diff in quote currency, negative to sell
+ */
+export function ordersFor({ weights, values, equity, minTradePct = 0.01 }) {
+  const out = [];
+  for (const [s, target] of Object.entries(weights)) {
+    const value = values.get(s) ?? 0;
+    const cur = equity > 0 ? value / equity : 0;
+    if ((target === 0 && value > 0) || (target > 0 && Math.abs(target - cur) >= minTradePct)) {
+      out.push({ symbol: s, w: target, diff: target * equity - value });
+    }
+  }
+  return out.sort((a, b) => a.diff - b.diff);
+}
+
+/**
  * @param {object} a
  * @param {object} a.strategy from v7Strategies
  * @param {object} a.params already resolved (resolveParams)
@@ -129,6 +165,7 @@ export function runBacktest({
     const qty = spend / price;
     const f = spend * fee;
     cash -= spend + f;
+    if (cash < 0 && cash > -1e-6) cash = 0; // floating-point crumbs from spending it all
     feesPaid += f; slipPaid += qty * base * slip; tradedNotional += spend;
     const p = pos.get(s) || { qty: 0, cost: 0, entryT: t, pnl: 0, spent: 0 };
     p.qty += qty; p.cost += spend + f; p.spent += spend + f;
@@ -201,19 +238,11 @@ export function runBacktest({
     };
     const targets = strategy.decide(ctx);
     if (!targets) continue;
-    const w = {};
-    let sum = 0;
+    const weights = targetWeights({ targets, traded, blocked, maxPositionPct: risk.maxPositionPct });
+    const values = new Map(traded.map((s) => [s, (pos.get(s)?.qty ?? 0) * (lastClose.get(s) ?? 0)]));
+    const changes = new Set(ordersFor({ weights, values, equity, minTradePct }).map((o) => o.symbol));
     for (const s of traded) {
-      const raw = Math.max(0, num(targets[s], 0));
-      if (raw === 0) blocked.delete(s);
-      w[s] = blocked.has(s) ? 0 : Math.min(risk.maxPositionPct, raw);
-      sum += w[s];
-    }
-    for (const s of traded) {
-      const target = sum > 1 ? w[s] / sum : w[s];
-      const value = (pos.get(s)?.qty ?? 0) * (lastClose.get(s) ?? 0);
-      const cur = equity > 0 ? value / equity : 0;
-      if ((target === 0 && value > 0) || (target > 0 && Math.abs(target - cur) >= minTradePct)) pending.set(s, { w: target, equity });
+      if (changes.has(s)) pending.set(s, { w: weights[s], equity });
       else pending.delete(s);
     }
   }

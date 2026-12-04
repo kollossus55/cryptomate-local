@@ -25,7 +25,7 @@ const LEGACY_DIRS = ['autoTradingWorker', 'altcoinScannerWorker', 'technicalAnal
 const V6_DIRS = ['v6Engine', 'v6Control'];
 // V7 folders take every v7*.js plus the V6 modules they import.
 const V7_DIRS = ['v7Workbench'];
-const V7_DEPS = new Set(['v6Stats.js']);
+const V7_DEPS = new Set(['v6Stats.js', 'v6Exchanges.js']);
 const FUNCTION_DIRS = [...LEGACY_DIRS, ...V6_DIRS, ...V7_DIRS];
 
 const header =

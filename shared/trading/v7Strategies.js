@@ -393,6 +393,13 @@ export const V7_STRATEGIES = Object.freeze([
   }),
 ]);
 
+/** Bars a strategy needs before its first decision: the longest length-type setting, plus a margin. */
+export function warmupBars(strategy, params) {
+  let n = 0;
+  for (const [k, p] of Object.entries(strategy.params)) if (p.type === 'int') n = Math.max(n, params[k] ?? p.default);
+  return n + 5;
+}
+
 export function getV7Strategy(id) {
   const s = V7_STRATEGIES.find((x) => x.id === id);
   if (!s) throw new Error(`Unknown strategy ${id}`);

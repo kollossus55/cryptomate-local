@@ -12,6 +12,7 @@ import { sma, rsi, priorMax, priorMin, roc, V7_STRATEGIES, getV7Strategy, resolv
 import { runBacktest, resolveSettings, neighbours, DEFAULT_RISK } from '../shared/trading/v7Backtest.js';
 import { handleWorkbench } from '../shared/trading/v7Workbench.js';
 import { readTrials } from '../shared/trading/v7Store.js';
+import { newDeployment, walkBook, tickDeployment, latestClosedBar, readDeployment, readFills, VENUES } from '../shared/trading/v7Deploy.js';
 
 let passed = 0, failed = 0;
 const pending = [];
@@ -247,6 +248,151 @@ test('workbench: backtest logs a trial, saves a run with a scorecard; deleting a
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+
+// ---------- paper deployments (stage 2) ----------
+
+/** A fake market hub: one price per symbol, a deep book 0.1% either side. */
+function fakeHub(prices) {
+  const calls = { book: 0, ticker: 0 };
+  return {
+    calls,
+    async ticker(s) { calls.ticker++; if (!(prices[s] > 0)) throw new Error('no price'); return { price: prices[s] }; },
+    async book(s) { calls.book++; const p = prices[s]; if (!(p > 0)) throw new Error('no book'); return { bids: [[p * 0.999, 1e9]], asks: [[p * 1.001, 1e9]] }; },
+  };
+}
+
+async function inTemp(fn) {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'v7dep-'));
+  try { configureV7Bars({ dir }); await fn(dir); } finally { configureV7Bars({}); rmSync(dir, { recursive: true, force: true }); }
+}
+
+test('newDeployment: paper only, known exchange, sane capital, venue fee by default', () => {
+  assert.throws(() => newDeployment({ strategyId: 'sma_trend', venue: 'binance', capital: 500, mode: 'live' }), /stage 5/);
+  assert.throws(() => newDeployment({ strategyId: 'sma_trend', venue: 'nowhere', capital: 500 }), /Unknown exchange/);
+  assert.throws(() => newDeployment({ strategyId: 'sma_trend', venue: 'binance', capital: 1 }), /Capital/);
+  const d = newDeployment({ strategyId: 'sma_trend', venue: 'kraken', capital: 300, tf: '1h' });
+  assert.strictEqual(d.feePct, VENUES.kraken.takerFeePct);
+  assert.strictEqual(d.mode, 'paper');
+  assert.strictEqual(d.cash, 300);
+});
+
+test('walkBook: fills by quantity or by notional across levels', () => {
+  const asks = [[100, 1], [101, 2]];
+  const byQty = walkBook(asks, { qty: 2 });
+  assert.strictEqual(byQty.qty, 2);
+  assert.strictEqual(byQty.notional, 201);
+  const byCash = walkBook(asks, { notional: 150 });
+  assert.ok(Math.abs(byCash.notional - 150) < 1e-9 && byCash.complete);
+  assert.strictEqual(walkBook(asks, { qty: 10 }).complete, false);
+});
+
+test('deployment tick: decides once per closed bar, fills at the venue book with its fee', () => inTemp(async () => {
+  const ms = TF_MS['1h'];
+  const t0 = Date.UTC(2025, 5, 1);
+  const closes = Array.from({ length: 400 }, (_, i) => 100 + i * 0.1); // steady rise: trend is on
+  const fake = fakeBinance(closes, { t0, ms });
+  const now = t0 + 400 * ms + 60_000; // a minute after bar 399 closed
+  const prices = { BTCUSDT: closes.at(-1) };
+  const hub = fakeHub(prices);
+  const d = newDeployment({ strategyId: 'sma_trend', params: { symbols: 'BTC', len: 20 }, tf: '1h', venue: 'bybit', capital: 500, now });
+  await tickDeployment(d, { hub, now, fetchFn: fake.fn });
+  assert.strictEqual(d.lastError, null);
+  assert.strictEqual(d.lastDecisionBar, latestClosedBar('1h', now));
+  assert.strictEqual(d.recentFills.length, 1);
+  const f = d.recentFills[0];
+  assert.strictEqual(f.side, 'buy');
+  assert.strictEqual(f.venue, 'bybit');
+  assert.ok(Math.abs(f.price - prices.BTCUSDT * 1.001) < 1e-9);
+  assert.ok(Math.abs(f.fee - f.notional * 0.001) < 1e-9);
+  assert.ok(d.cash >= 0 && d.cash < 1, `cash ${d.cash}, fills ${JSON.stringify(d.recentFills)}`);
+  // Same bar again: no new decision, no new fill.
+  await tickDeployment(d, { hub, now: now + 30_000, fetchFn: fake.fn });
+  assert.strictEqual(d.recentFills.length, 1);
+  assert.strictEqual(d.decisions, 1);
+}));
+
+test('deployment tick: stop-loss sells at the book and blocks re-entry; the floor stops it for good', () => inTemp(async () => {
+  const ms = TF_MS['1h'];
+  const t0 = Date.UTC(2025, 5, 1);
+  const closes = Array.from({ length: 400 }, (_, i) => 100 + i * 0.1);
+  const fake = fakeBinance(closes, { t0, ms });
+  const now = t0 + 400 * ms + 60_000;
+  const prices = { BTCUSDT: closes.at(-1) };
+  const hub = fakeHub(prices);
+  const d = newDeployment({ strategyId: 'sma_trend', params: { symbols: 'BTC', len: 20 }, tf: '1h', venue: 'binance', capital: 500, risk: { stopLossPct: 0.05 }, now });
+  await tickDeployment(d, { hub, now, fetchFn: fake.fn });
+  assert.ok(d.positions.BTCUSDT);
+  prices.BTCUSDT *= 0.9;
+  await tickDeployment(d, { hub, now: now + 60_000, fetchFn: fake.fn });
+  const stop = d.recentFills.find((x) => x.reason === 'stop-loss');
+  assert.ok(stop, 'stopped out');
+  assert.ok(!d.positions.BTCUSDT);
+  assert.deepStrictEqual(d.blocked, ['BTCUSDT']);
+
+  const e = newDeployment({ strategyId: 'buy_hold', params: { symbols: 'BTC' }, tf: '1h', venue: 'binance', capital: 500, risk: { floorPct: 0.2 }, now });
+  prices.BTCUSDT = closes.at(-1);
+  await tickDeployment(e, { hub, now, fetchFn: fake.fn });
+  assert.ok(e.positions.BTCUSDT);
+  prices.BTCUSDT *= 0.7;
+  await tickDeployment(e, { hub, now: now + 60_000, fetchFn: fake.fn });
+  assert.strictEqual(e.status, 'stopped');
+  assert.match(e.stopReason, /Drawdown floor/);
+  assert.strictEqual(Object.keys(e.positions).length, 0);
+}));
+
+test('deployment decisions match the backtest bar for bar', () => inTemp(async () => {
+  const ms = TF_MS['1h'];
+  const t0 = Date.UTC(2025, 5, 1);
+  const closes = wave(600, 100, 0.2, 50);
+  const fake = fakeBinance(closes, { t0, ms });
+  const strat = getV7Strategy('sma_cross');
+  const params = resolveParams(strat, { symbols: 'BTC', fast: 5, slow: 20 });
+  const startBar = 420;
+  const prices = { BTCUSDT: 0 };
+  const hub = fakeHub(prices);
+  const d = newDeployment({ strategyId: 'sma_cross', params, tf: '1h', venue: 'binance', capital: 1000, feePct: 0, now: t0 });
+  const live = [];
+  for (let i = startBar; i < 600; i++) {
+    prices.BTCUSDT = closes[i];
+    const before = d.recentFills.length;
+    await tickDeployment(d, { hub, now: t0 + (i + 1) * ms + 30_000, fetchFn: fake.fn });
+    for (const f of d.recentFills.slice(before)) live.push(`${i}:${f.side}`);
+  }
+  // The backtest fills at the next bar's open, so its bar index is one later.
+  const bt = runBacktest({ strategy: strat, params, bars: new Map([['BTCUSDT', bars(closes, { t0, ms })]]), tf: '1h', from: t0 + startBar * ms, costs: NO_COST });
+  const fromBt = bt.fills.map((f) => `${Math.round((f.t - t0) / ms) - 1}:${f.side}`);
+  assert.ok(live.length >= 4, `only ${live.length} live fills`);
+  assert.deepStrictEqual(live, fromBt);
+}));
+
+test('workbench: deploy from a saved run to several exchanges, pause, stop, delete', () => inTemp(async () => {
+  const ms = TF_MS['1d'];
+  const t0 = Date.UTC(2024, 0, 1);
+  const closes = wave(700, 100, 0.2, 60, 0.001);
+  const fake = fakeBinance(closes, { t0, ms });
+  const now = t0 + 700 * ms + 60_000;
+  const hub = fakeHub({ BTCUSDT: closes.at(-1) });
+  const { run } = await handleWorkbench({ action: 'backtest', strategyId: 'buy_hold', tf: '1d', params: { symbols: 'BTC' }, from: t0 + 100 * ms }, { now, fetchFn: fake.fn, hub });
+  const { deployments } = await handleWorkbench({ action: 'deploy', runId: run.id, venues: ['binance', 'kraken'], capital: 200 }, { now, hub });
+  assert.strictEqual(deployments.length, 2);
+  assert.deepStrictEqual(deployments.map((x) => x.venue), ['binance', 'kraken']);
+  await assert.rejects(handleWorkbench({ action: 'deploy', strategyId: 'buy_hold', venues: ['binance'], capital: 200, mode: 'live' }, { now, hub }), /stage 5/);
+  const tick = await handleWorkbench({ action: 'tick' }, { now, fetchFn: fake.fn, hub });
+  assert.strictEqual(tick.ticked.length, 2);
+  assert.ok(tick.logLine.includes('2 paper fills'));
+  const [a, b] = deployments;
+  assert.ok(readDeployment(a.id).positions.BTCUSDT);
+  assert.ok(readFills(b.id).length === 1 && readFills(b.id)[0].venue === 'kraken');
+  await handleWorkbench({ action: 'pause', id: a.id }, { now, hub });
+  assert.strictEqual((await handleWorkbench({ action: 'tick' }, { now: now + ms, fetchFn: fake.fn, hub })).ticked.length, 1);
+  await assert.rejects(handleWorkbench({ action: 'deleteDeployment', id: a.id }, { hub }), /Stop a deployment/);
+  const stopped = (await handleWorkbench({ action: 'stop', id: a.id }, { now, hub })).deployment;
+  assert.strictEqual(stopped.status, 'stopped');
+  assert.strictEqual(stopped.positions.length, 0);
+  await handleWorkbench({ action: 'deleteDeployment', id: a.id }, { hub });
+  assert.strictEqual((await handleWorkbench({ action: 'deployments' }, { hub })).deployments.length, 1);
+}));
 
 for (const p of pending) await p();
 console.log(`\n${passed} passed, ${failed} failed`);

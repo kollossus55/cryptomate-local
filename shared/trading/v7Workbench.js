@@ -6,13 +6,43 @@
  *   strategies            the library, timeframes, defaults and the trial count
  *   backtest              runs one backtest with its scorecard, logs the trial, saves the run
  *   runs / run / deleteRun saved runs
+ *   venues                the 8 exchanges and their default fees
+ *   deploy                starts paper deployments: one strategy on one or more exchanges
+ *   deployments / deployment  list, or one with its fills
+ *   pause / resume / stop / deleteDeployment
+ *   tick                  runs every running deployment once (the scheduler calls this each minute)
  *
- * Read-only towards the exchanges (public candles only) and never places an order.
+ * Read-only towards the exchanges (public candles, prices and books) and never places an order.
  */
 import { DEFAULT_HISTORY_DAYS, TF_MS, V7_TIMEFRAMES, loadV7Bars } from './v7Bars.js';
 import { DEFAULT_COSTS, DEFAULT_RISK, V6_TRIAL_COUNT, resolveSettings, runBacktest, scorecard, thinCurve } from './v7Backtest.js';
-import { describeStrategies, getV7Strategy, resolveParams } from './v7Strategies.js';
+import { describeStrategies, getV7Strategy, resolveParams, warmupBars } from './v7Strategies.js';
 import { appendTrial, deleteRun, listRuns, newRunId, readRun, readTrials, saveRun } from './v7Store.js';
+import { createMarketHub } from './v6Exchanges.js';
+import {
+  MIN_ORDER_USD, VENUES, createDeployments, deleteDeployment, listDeploymentRecords, readDeployment, readFills, setStatus, summarise, tickAll,
+} from './v7Deploy.js';
+
+// The same hub as the V6 functions when one exists, so backoff is shared across the process.
+const HUB = Symbol.for('cryptomate.v6.hub');
+function sharedHub() {
+  const held = globalThis[HUB];
+  if (held?.hub) return held.hub;
+  const hub = createMarketHub({});
+  globalThis[HUB] = { key: '', hub };
+  return hub;
+}
+
+/** Settings for a deployment, from a saved run or given directly. */
+function deployInput(body) {
+  if (!body.runId) return body;
+  const run = readRun(body.runId);
+  if (!run) throw new Error('Saved backtest not found');
+  return {
+    ...body, strategyId: run.strategyId, params: run.params, tf: run.tf,
+    risk: body.risk ?? run.risk, fromRun: run.id,
+  };
+}
 
 const DAY = 86400000;
 
@@ -21,13 +51,6 @@ function toTime(v, fallback) {
   const t = typeof v === 'number' ? v : Date.parse(v);
   if (!Number.isFinite(t)) throw new Error(`Bad date ${v}`);
   return t;
-}
-
-/** Bars of warmup before `from`: the longest length-type setting, plus a margin. */
-function warmupBars(strategy, params) {
-  let n = 0;
-  for (const [k, p] of Object.entries(strategy.params)) if (p.type === 'int') n = Math.max(n, params[k]);
-  return n + 5;
 }
 
 export async function backtestAction(body, { now = Date.now(), fetchFn } = {}) {
@@ -84,7 +107,8 @@ export async function backtestAction(body, { now = Date.now(), fetchFn } = {}) {
 }
 
 export async function handleWorkbench(body = {}, opts = {}) {
-  switch (body.action) {
+  const hub = opts.hub || sharedHub();
+  switch (body.action ?? 'tick') {
     case 'strategies':
       return {
         strategies: describeStrategies(), timeframes: V7_TIMEFRAMES,
@@ -103,6 +127,34 @@ export async function handleWorkbench(body = {}, opts = {}) {
     case 'deleteRun':
       deleteRun(body.id);
       return { deleted: body.id };
+    case 'venues':
+      return { venues: Object.entries(VENUES).map(([id, v]) => ({ id, ...v })), minOrderUsd: MIN_ORDER_USD };
+    case 'deploy':
+      return { deployments: (await createDeployments(deployInput(body), opts)).map(summarise) };
+    case 'deployments':
+      return { deployments: listDeploymentRecords().map(summarise) };
+    case 'deployment': {
+      const d = readDeployment(body.id);
+      if (!d) throw new Error('Deployment not found');
+      return { deployment: d, fills: readFills(d.id, 500) };
+    }
+    case 'pause':
+      return { deployment: summarise(await setStatus(body.id, 'paused', { hub, now: opts.now })) };
+    case 'resume':
+      return { deployment: summarise(await setStatus(body.id, 'running', { hub, now: opts.now })) };
+    case 'stop':
+      return { deployment: summarise(await setStatus(body.id, 'stopped', { hub, now: opts.now })) };
+    case 'deleteDeployment':
+      await deleteDeployment(body.id);
+      return { deleted: body.id };
+    case 'tick': {
+      const ticked = await tickAll({ hub, now: opts.now, fetchFn: opts.fetchFn, ids: body.ids });
+      const fills = ticked.reduce((a, t) => a + t.fills, 0);
+      const errors = ticked.filter((t) => t.error);
+      // The scheduler writes logLine to the server log; quiet unless something happened.
+      const logLine = fills || errors.length ? `${ticked.length} running, ${fills} paper fills${errors.length ? `, errors: ${errors.map((e) => `${e.id}: ${e.error}`).join('; ')}` : ''}` : undefined;
+      return { ticked, logLine };
+    }
     default:
       throw new Error(`Unknown action ${body.action}`);
   }

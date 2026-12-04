@@ -9,7 +9,9 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Wrench, Play, Trash2, Info, AlertTriangle } from "lucide-react";
+import { Wrench, Play, Trash2, Info, AlertTriangle, Rocket } from "lucide-react";
+import { Link } from "react-router-dom";
+import { createPageUrl } from "@/components/utils";
 import { format } from "date-fns";
 import { LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer } from "recharts";
 
@@ -68,6 +70,42 @@ function Stat({ label, value, cls = "text-slate-100" }) {
     <div className="rounded-lg border border-slate-800 bg-slate-900/60 p-3">
       <div className="text-xs text-slate-400">{label}</div>
       <div className={`text-lg font-semibold ${cls}`}>{value}</div>
+    </div>
+  );
+}
+
+function DeployPanel({ run }) {
+  const qc = useQueryClient();
+  const venues = useQuery({ queryKey: ["v7", "venues"], queryFn: () => call({ action: "venues" }) });
+  const [chosen, setChosen] = useState(["binance"]);
+  const [capital, setCapital] = useState(500);
+  const deploy = useMutation({
+    mutationFn: () => call({ action: "deploy", runId: run.id, venues: chosen, capital: Number(capital) }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["v7", "deployments"] }),
+  });
+  const toggle = (id) => setChosen((c) => (c.includes(id) ? c.filter((x) => x !== id) : [...c, id]));
+  return (
+    <div className="space-y-3 rounded-md border border-sky-900 bg-sky-950/20 p-3">
+      <div className="flex items-center gap-2 text-sm font-medium text-slate-100"><Rocket className="h-4 w-4 text-sky-400" /> Deploy to paper trading</div>
+      <p className="text-xs text-slate-400">Runs these exact settings live, one paper account per exchange, filling against each exchange's real order book with its fee. Paper only: no real orders.</p>
+      <div className="flex flex-wrap gap-3">
+        {(venues.data?.venues || []).map((v) => (
+          <label key={v.id} className="flex items-center gap-1 text-sm text-slate-200">
+            <input type="checkbox" checked={chosen.includes(v.id)} onChange={() => toggle(v.id)} />
+            {v.name} <span className="text-xs text-slate-500">{(v.takerFeePct * 100).toFixed(2)}%</span>
+          </label>
+        ))}
+      </div>
+      <div className="flex flex-wrap items-end gap-3">
+        <Field label="Paper money per exchange ($)"><Input type="number" className="w-40 bg-slate-950 border-slate-700" value={capital} onChange={(e) => setCapital(e.target.value)} /></Field>
+        <Button onClick={() => deploy.mutate()} disabled={deploy.isPending || !chosen.length}>{deploy.isPending ? "Starting…" : `Deploy to ${chosen.length} exchange${chosen.length === 1 ? "" : "s"}`}</Button>
+      </div>
+      {deploy.error && <div className="text-sm text-red-300">{errText(deploy.error)}</div>}
+      {deploy.data && (
+        <div className="text-sm text-emerald-300">
+          Started {deploy.data.deployments.length} paper deployment{deploy.data.deployments.length === 1 ? "" : "s"}. <Link className="text-sky-400 underline" to={createPageUrl("Deployments")}>Open Deployments</Link>
+        </div>
+      )}
     </div>
   );
 }
@@ -215,6 +253,7 @@ export default function Workbench() {
                       </LineChart>
                     </ResponsiveContainer>
                   </div>
+                  <DeployPanel key={current.id} run={current} />
                   {current.warnings?.length > 0 && (
                     <div className="flex gap-2 rounded-md border border-amber-800 bg-amber-950/30 p-2 text-xs text-amber-200"><AlertTriangle className="h-4 w-4 shrink-0" />{current.warnings.join(" · ")}</div>
                   )}

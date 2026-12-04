@@ -38,6 +38,9 @@ const JOBS = [
   // appends closed Binance bars and would-be fills to data/research/v6-forward/. No orders, no
   // Portfolio, no certificates. Results stay locked until 2027-05-14 (docs/rebuild/forward-test.md).
   { name: 'forwardTest', script: 'scripts/v6/forward-test.mjs', everyMinutes: 60, timeoutMs: 15 * 60_000 },
+  // V7 rebuild, stage 2 (docs/rebuild/v7-plan.md): paper deployments, one strategy on one
+  // exchange each. Marks, checks stops and decides on newly closed bars. Paper only.
+  { name: 'v7Paper', fn: 'v7Workbench', everyMinutes: 1, payload: { action: 'tick' } },
 ];
 
 // ---------------------------------------------------------------------------
@@ -105,7 +108,7 @@ export class Scheduler {
         }
         this.running.add(job.name);
         try {
-          const result = job.script ? await runScript(job.script, job.timeoutMs) : await this.registry.invoke(job.fn, {});
+          const result = job.script ? await runScript(job.script, job.timeoutMs) : await this.registry.invoke(job.fn, job.payload ?? {});
           this.lastRun[job.name] = { at: new Date().toISOString(), ok: true, result };
           // Worker console output never reaches the log files, so a job that wants
           // a durable line per cycle returns it.

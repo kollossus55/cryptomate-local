@@ -65,25 +65,34 @@ function filePath(venue, tf, symbol) {
   return path.join(cacheRoot(), venue, tf, `${symbol}.json`);
 }
 
+/**
+ * The cache file: bars oldest first, and historyStart, the earliest time already asked
+ * for (the venue had nothing older), so a longer request does not re-download.
+ */
+function readCache(symbol, tf, venue) {
+  const f = filePath(venue, tf, symbol);
+  if (!existsSync(f)) return { bars: [], historyStart: null };
+  try {
+    const j = JSON.parse(readFileSync(f, 'utf8'));
+    const bars = (j.bars || []).map(([t, o, h, l, c, v, qv]) => ({ t, o, h, l, c, v, qv }));
+    return { bars, historyStart: Number.isFinite(j.historyStart) ? j.historyStart : bars[0]?.t ?? null };
+  } catch {
+    return { bars: [], historyStart: null };
+  }
+}
+
 /** Cached bars, oldest first, or [] when none are cached. */
 export function readCachedBars(symbol, tf, { venue = 'binance' } = {}) {
   assertSymbol(symbol);
   assertTimeframe(tf);
-  const f = filePath(venue, tf, symbol);
-  if (!existsSync(f)) return [];
-  try {
-    const rows = JSON.parse(readFileSync(f, 'utf8')).bars || [];
-    return rows.map(([t, o, h, l, c, v, qv]) => ({ t, o, h, l, c, v, qv }));
-  } catch {
-    return [];
-  }
+  return readCache(symbol, tf, venue).bars;
 }
 
-function writeCachedBars(symbol, tf, venue, bars) {
+function writeCache(symbol, tf, venue, bars, historyStart) {
   const f = filePath(venue, tf, symbol);
   mkdirSync(path.dirname(f), { recursive: true });
   const tmp = `${f}.tmp`;
-  writeFileSync(tmp, JSON.stringify({ venue, symbol, tf, updated: Date.now(), bars: bars.map((b) => [b.t, b.o, b.h, b.l, b.c, b.v, b.qv]) }));
+  writeFileSync(tmp, JSON.stringify({ venue, symbol, tf, updated: Date.now(), historyStart, bars: bars.map((b) => [b.t, b.o, b.h, b.l, b.c, b.v, b.qv]) }));
   renameSync(tmp, f);
 }
 
@@ -106,10 +115,10 @@ async function fetchBinance(symbol, tf, start, now, fetchFn) {
     const rows = await getJson(fetchFn, `https://api.binance.com/api/v3/klines?symbol=${symbol}&interval=${BINANCE_TF[tf]}&startTime=${from}&limit=1000`);
     if (!Array.isArray(rows) || !rows.length) break;
     for (const k of rows) {
-      out.push({ t: Number(k[0]), o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5], qv: +k[7] });
+      if (Number(k[0]) <= now) out.push({ t: Number(k[0]), o: +k[1], h: +k[2], l: +k[3], c: +k[4], v: +k[5], qv: +k[7] });
     }
     const next = Number(rows.at(-1)[0]) + TF_MS[tf];
-    if (next <= from || rows.length < 1000) break;
+    if (next <= from || next > now || rows.length < 1000) break;
     from = next;
   }
   return out;
@@ -149,15 +158,21 @@ export async function refreshBars(symbol, tf, { venue = 'binance', now = Date.no
   assertTimeframe(tf);
   const fetcher = FETCHERS[venue];
   if (!fetcher) throw new Error(`No history source for ${venue}: use ${BAR_VENUES.join(' or ')}`);
-  const cached = readCachedBars(symbol, tf, { venue });
+  const { bars: cached, historyStart } = readCache(symbol, tf, venue);
   const ms = TF_MS[tf];
   const days = historyDays ?? DEFAULT_HISTORY_DAYS[tf];
   const wantFrom = Math.floor((now - days * 86400000) / ms) * ms;
   let fresh = [];
   let error = null;
+  let start = historyStart;
   try {
-    // Extend backwards when a longer history is asked for than is cached.
-    if (cached.length && cached[0].t > wantFrom + ms) fresh.push(...await fetcher(symbol, tf, wantFrom, cached[0].t - 1, fetchFn));
+    // Extend backwards when a longer history is asked for than was ever asked before.
+    if (cached.length && wantFrom < historyStart) {
+      const older = await fetcher(symbol, tf, wantFrom, cached[0].t - 1, fetchFn);
+      fresh.push(...older.filter((b) => b.t < cached[0].t));
+      start = wantFrom;
+    }
+    if (!cached.length) start = wantFrom;
     fresh.push(...await fetcher(symbol, tf, cached.length ? cached.at(-1).t + ms : wantFrom, now, fetchFn));
   } catch (e) {
     error = e.message;
@@ -167,7 +182,7 @@ export async function refreshBars(symbol, tf, { venue = 'binance', now = Date.no
   const byT = new Map(cached.map((b) => [b.t, b]));
   for (const b of closed) byT.set(b.t, b);
   const bars = [...byT.values()].sort((a, b) => a.t - b.t);
-  if (closed.length) writeCachedBars(symbol, tf, venue, bars);
+  if (closed.length || (bars.length && start !== historyStart)) writeCache(symbol, tf, venue, bars, start);
   return { bars, fetched: closed.length, error };
 }
 

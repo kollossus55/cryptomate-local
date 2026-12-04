@@ -66,6 +66,7 @@ import SignalTests from './pages/SignalTests';
 import RiskControls from './pages/RiskControls';
 import Exchanges from './pages/Exchanges';
 import Workbench from './pages/Workbench'; // V7 strategy workbench
+import Deployments from './pages/Deployments'; // V7 paper deployments
 import __Layout from './Layout.jsx';
 
 
@@ -89,6 +90,7 @@ export const PAGES = {
     "RiskControls": RiskControls,
     "Exchanges": Exchanges,
     "Workbench": Workbench,
+    "Deployments": Deployments,
 }
 
 export const pagesConfig = {
