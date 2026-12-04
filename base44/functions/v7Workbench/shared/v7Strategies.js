@@ -256,6 +256,105 @@ function prepareFilter(bars, p) {
   return { c, ma: sma(c, p.filterLen) };
 }
 
+// ---------- SP500-AI composite votes ----------
+
+export const COMPOSITE_MEMBERS = Object.freeze(['ha', 'ssl', 'cmo', 'rsi', 'tmo', 'mf']);
+/** First bar index at which every vote is fully formed. */
+export const COMPOSITE_WARMUP = 20;
+
+/**
+ * The six votes of the old SP500-AI composite (shared/trading/signalEngine.js
+ * compositeComponent, on shared/trading/indicators.js), as whole causal series so a
+ * backtest does not recompute them per bar. Same formulas and thresholds; a test checks
+ * the vote count against the original on every bar.
+ *   ha   Heikin Ashi candle is green
+ *   ssl  SSL channel (9) is up: close last broke above the 9-bar average high
+ *   cmo  Chande momentum (14) above 0
+ *   rsi  Wilder RSI (14) above 50 and at most 90 (a flat stretch counts as 50)
+ *   tmo  True momentum (14, 5, 3): main above signal and above 0
+ *   mf   Money flow index (14) above 50 and at most 95
+ * Each is a Uint8Array of 0/1; values before COMPOSITE_WARMUP are 0.
+ */
+export function compositeVoteSeries(bars) {
+  const n = bars.length;
+  const o = bars.map((b) => b.o), h = bars.map((b) => b.h), l = bars.map((b) => b.l), c = bars.map((b) => b.c), v = bars.map((b) => b.v ?? 0);
+  const out = Object.fromEntries(COMPOSITE_MEMBERS.map((k) => [k, new Uint8Array(n)]));
+  if (n < 2) return out;
+  const P = 14, SSL = 9, CALC = 5, SMOOTH = 3;
+  // Heikin Ashi
+  let hOpen = (o[0] + c[0]) / 2, hClose = (o[0] + h[0] + l[0] + c[0]) / 4;
+  const ha = new Uint8Array(n);
+  ha[0] = hClose > hOpen ? 1 : 0;
+  for (let i = 1; i < n; i++) {
+    const nc = (o[i] + h[i] + l[i] + c[i]) / 4, no = (hOpen + hClose) / 2;
+    ha[i] = nc > no ? 1 : 0;
+    hOpen = no; hClose = nc;
+  }
+  // SSL channel state
+  const ssl = new Uint8Array(n);
+  let hlv = 0;
+  for (let i = SSL; i < n; i++) {
+    let sh = 0, sl = 0;
+    for (let k = i - SSL + 1; k <= i; k++) { sh += h[k]; sl += l[k]; }
+    if (c[i] > sh / SSL) hlv = 1; else if (c[i] < sl / SSL) hlv = -1;
+    ssl[i] = hlv > 0 ? 1 : 0;
+  }
+  // CMO and MFI over the last 14 changes
+  const cm = new Uint8Array(n), mf = new Uint8Array(n);
+  const tp = (k) => (h[k] + l[k] + c[k]) / 3;
+  for (let i = P; i < n; i++) {
+    let up = 0, down = 0, pos = 0, neg = 0;
+    for (let k = i - P + 1; k <= i; k++) {
+      const d = c[k] - c[k - 1];
+      if (d > 0) up += d; else down -= d;
+      const t = tp(k), tPrev = tp(k - 1), flow = t * v[k];
+      if (t > tPrev) pos += flow; else if (t < tPrev) neg += flow;
+    }
+    cm[i] = up + down > 0 && up - down > 0 ? 1 : 0;
+    const m = neg === 0 ? (pos === 0 ? 50 : 100) : 100 - 100 / (1 + pos / neg);
+    mf[i] = m > 50 && m <= 95 ? 1 : 0;
+  }
+  // Wilder RSI, flat = 50
+  const rs = new Uint8Array(n);
+  if (n > P) {
+    let g = 0, ls = 0;
+    for (let i = 1; i <= P; i++) { const d = c[i] - c[i - 1]; if (d >= 0) g += d; else ls -= d; }
+    g /= P; ls /= P;
+    const val = () => (g === 0 && ls === 0 ? 50 : ls === 0 ? 100 : 100 - 100 / (1 + g / ls));
+    let r = val();
+    rs[P] = r > 50 && r <= 90 ? 1 : 0;
+    for (let i = P + 1; i < n; i++) {
+      const d = c[i] - c[i - 1];
+      g = (g * (P - 1) + (d > 0 ? d : 0)) / P;
+      ls = (ls * (P - 1) + (d < 0 ? -d : 0)) / P;
+      r = val();
+      rs[i] = r > 50 && r <= 90 ? 1 : 0;
+    }
+  }
+  // TMO: raw tally from bar 14, main = EMA(5) seeded by an SMA, signal = EMA(3) of main
+  const tm = new Uint8Array(n);
+  const raw = new Float64Array(n).fill(NaN), main = new Float64Array(n).fill(NaN), sig = new Float64Array(n).fill(NaN);
+  for (let i = P; i < n; i++) {
+    let sum = 0;
+    for (let j = 1; j <= P; j++) { const d = c[i] - c[i - j]; sum += d > 0 ? 1 : d < 0 ? -1 : 0; }
+    raw[i] = sum;
+  }
+  const kM = 2 / (CALC + 1), kS = 2 / (SMOOTH + 1);
+  for (let i = P; i < n; i++) {
+    if (i === P + CALC - 1) { let s0 = 0; for (let k = P; k <= i; k++) s0 += raw[k]; main[i] = s0 / CALC; }
+    else if (i > P + CALC - 1) main[i] = raw[i] * kM + main[i - 1] * (1 - kM);
+    const m0 = P + CALC - 1;
+    if (i === m0 + SMOOTH - 1) { let s0 = 0; for (let k = m0; k <= i; k++) s0 += main[k]; sig[i] = s0 / SMOOTH; }
+    else if (i > m0 + SMOOTH - 1) sig[i] = main[i] * kS + sig[i - 1] * (1 - kS);
+    tm[i] = main[i] > sig[i] && main[i] > 0 ? 1 : 0;
+  }
+  Object.assign(out, { ha, ssl, cmo: cm, rsi: rs, tmo: tm, mf });
+  for (const k of COMPOSITE_MEMBERS) out[k].fill(0, 0, Math.min(n, COMPOSITE_WARMUP));
+  return out;
+}
+
+const COMPOSITE_NAMES = { ha: 'Heikin Ashi', ssl: 'SSL channel', cmo: 'CMO', rsi: 'RSI', tmo: 'TMO', mf: 'Money flow' };
+
 // ---------- library ----------
 
 export const V7_STRATEGIES = Object.freeze([
@@ -568,6 +667,33 @@ export const V7_STRATEGIES = Object.freeze([
         targets[s] = (Math.floor(frac * p.levels + 1e-9) / p.levels) / n;
       }
       return targets;
+    },
+  }),
+  defineV7Strategy({
+    id: 'sp500ai_composite',
+    name: 'SP500-AI composite: six indicators vote',
+    family: 'Composite',
+    description: 'The old auto-trader\'s SP500-AI signal. Six indicators each vote bullish or not: Heikin Ashi, SSL channel, CMO, RSI, TMO and money flow. Buys a coin when at least the "buy" number agree, and sells when fewer than the "sell" number still do. Equal weight per coin. Earlier study (Nov 2026): the daily "all 6 to buy, sell under 3" version made +16.8% from 2021 to 2026 when picked fairly, against +67.8% for holding BTC; 4h and 1h versions lost most of their money to fees and false signals.',
+    params: {
+      symbols: { label: 'Coins', type: 'symbols', default: DEFAULT_SYMBOLS },
+      enter: { label: 'Buy when at least this many agree', type: 'int', default: 6, min: 1, max: 6, step: 1 },
+      exitBelow: { label: 'Sell when fewer than this many agree', type: 'int', default: 3, min: 1, max: 6, step: 1 },
+      ...Object.fromEntries(COMPOSITE_MEMBERS.map((k) => [`use_${k}`, { label: `Vote: ${COMPOSITE_NAMES[k]}`, type: 'bool', default: true }])),
+    },
+    prepare: (bars, p) => perSymbol(bars, p, (b) => compositeVoteSeries(b)),
+    decide: (ctx) => {
+      const p = ctx.params;
+      let members = COMPOSITE_MEMBERS.filter((k) => p[`use_${k}`]);
+      if (!members.length) members = COMPOSITE_MEMBERS; // all off means all on, as in the original
+      const need = Math.min(p.enter, members.length);
+      const keep = Math.min(p.exitBelow, members.length);
+      return equalWeight(ctx, (s, i) => {
+        if (i < COMPOSITE_WARMUP) return false;
+        const x = ctx.prep[s];
+        let votes = 0;
+        for (const k of members) votes += x[k][i];
+        return ctx.held(s) ? votes >= keep : votes >= need;
+      });
     },
   }),
   defineV7Strategy({

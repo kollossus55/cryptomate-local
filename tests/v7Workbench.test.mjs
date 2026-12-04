@@ -8,7 +8,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { configureV7Bars, refreshBars, readCachedBars, TF_MS } from '../shared/trading/v7Bars.js';
-import { sma, rsi, priorMax, priorMin, roc, emaFinite, atr, V7_STRATEGIES, getV7Strategy, resolveParams } from '../shared/trading/v7Strategies.js';
+import { sma, rsi, priorMax, priorMin, roc, emaFinite, atr, V7_STRATEGIES, getV7Strategy, resolveParams, compositeVoteSeries, COMPOSITE_MEMBERS, COMPOSITE_WARMUP } from '../shared/trading/v7Strategies.js';
+import { compositeComponent } from '../shared/trading/signalEngine.js';
 import { runBacktest, resolveSettings, neighbours, DEFAULT_RISK } from '../shared/trading/v7Backtest.js';
 import { handleWorkbench } from '../shared/trading/v7Workbench.js';
 import { readTrials } from '../shared/trading/v7Store.js';
@@ -669,7 +670,7 @@ test('test exchange: a lost answer is settled from Binance next tick; a short ac
 
 // ---------- added strategies ----------
 
-const NEW_IDS = ['macd_trend', 'ema_cross', 'atr_breakout', 'dca_dip', 'grid_range', 'rsi_momentum'];
+const NEW_IDS = ['macd_trend', 'ema_cross', 'atr_breakout', 'dca_dip', 'grid_range', 'rsi_momentum', 'sp500ai_composite'];
 
 test('indicators: EMA from the first finite values, Wilder ATR', () => {
   const e = emaFinite([NaN, NaN, 1, 2, 3, 4], 2);
@@ -745,6 +746,48 @@ test('added strategies: deployment decisions match the backtest bar for bar', ()
     assert.deepStrictEqual(live, fromBt, `${id}: live ${live.join(" ")} / backtest ${fromBt.join(" ")}`);
   }
 }));
+
+
+test('SP500-AI composite: vote count matches the original signal engine on every bar', () => {
+  let seed = 7;
+  const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+  const bs = [];
+  let px = 100;
+  for (let i = 0; i < 400; i++) {
+    const o = px;
+    px *= 1 + (rnd() - 0.5) * 0.06 + (i % 120 < 60 ? 0.003 : -0.003);
+    if (i >= 200 && i < 206) px = o; // a flat stretch
+    const c = px;
+    bs.push({ t: T0 + i * H, o, h: Math.max(o, c) * (1 + rnd() * 0.02), l: Math.min(o, c) * (1 - rnd() * 0.02), c, v: 10 + rnd() * 90 });
+  }
+  const votes = compositeVoteSeries(bs);
+  const candles = bs.map((b) => ({ open: b.o, high: b.h, low: b.l, close: b.c, volume: b.v }));
+  const all = Object.fromEntries(['ha', 'ssl', 'cmo', 'airsi', 'tmo', 'mf'].map((k) => [`sp500ai_${k}`, true]));
+  let checked = 0, bullish6 = 0;
+  for (let i = COMPOSITE_WARMUP; i < bs.length; i++) {
+    const orig = compositeComponent(candles.slice(0, i + 1), all);
+    const mine = COMPOSITE_MEMBERS.reduce((a, k) => a + votes[k][i], 0);
+    assert.strictEqual(mine, orig.bullCount, `bar ${i}: ${mine} vs ${orig.bullCount}`);
+    const names = { ha: 'Heikin Ashi', ssl: 'SSL Channel', cmo: 'CMO', rsi: 'RSI', tmo: 'TMO', mf: 'Money Flow' };
+    for (const k of COMPOSITE_MEMBERS) assert.strictEqual(Boolean(votes[k][i]), orig.votes.find((x) => x.name === names[k]).bull, `bar ${i} ${k}`);
+    if (mine === 6) bullish6++;
+    checked++;
+  }
+  assert.ok(checked > 350 && bullish6 > 5, `checked ${checked}, all-six bars ${bullish6}`);
+});
+
+test('SP500-AI composite: buy and sell vote counts, switched-off votes', () => {
+  const g = getV7Strategy('sp500ai_composite');
+  const p = resolveParams(g, { symbols: 'BTC', enter: 5, exitBelow: 3, use_mf: false });
+  const prep = { BTCUSDT: Object.fromEntries(COMPOSITE_MEMBERS.map((k, j) => [k, Uint8Array.from({ length: 30 }, () => (j < 4 ? 1 : 0))])) };
+  const ctx = (held) => ({ step: 0, params: p, prep, idx: () => 25, held: () => held, weight: () => 0 });
+  // 4 of the 5 voting members agree (mf is off): not enough to buy 5, enough to keep (>= 3).
+  assert.strictEqual(g.decide(ctx(false)).BTCUSDT, 0);
+  assert.strictEqual(g.decide(ctx(true)).BTCUSDT, 1);
+  const p2 = resolveParams(g, { symbols: 'BTC', enter: 4 });
+  assert.strictEqual(g.decide({ ...ctx(false), params: p2 }).BTCUSDT, 1);
+  assert.strictEqual(g.decide({ ...ctx(false), idx: () => COMPOSITE_WARMUP - 1 }).BTCUSDT, 0, 'nothing before the warmup');
+});
 
 for (const p of pending) await p();
 console.log(`\n${passed} passed, ${failed} failed`);
