@@ -156,3 +156,27 @@ button:focus-visible {
     @apply bg-background text-foreground;
   }
 }
+
+/* V7 pages (Workbench, Deployments, Risk, Exchange keys): form fields on the dark theme.
+   The app's base theme is light, so field text defaulted to near-black on dark boxes. */
+@layer components {
+  .v7-form input:not([type="checkbox"]):not([type="radio"]),
+  .v7-form select,
+  .v7-form textarea {
+    color: rgb(241 245 249);
+    background-color: rgb(15 23 42);
+    border-color: rgb(100 116 139);
+    color-scheme: dark; /* light date-picker and number-spinner icons */
+  }
+  .v7-form input::placeholder, .v7-form textarea::placeholder { color: rgb(148 163 184); }
+  .v7-form input:not([type="checkbox"]):not([type="radio"]):focus,
+  .v7-form select:focus,
+  .v7-form textarea:focus {
+    border-color: rgb(56 189 248);
+    box-shadow: 0 0 0 2px rgb(56 189 248 / 0.35);
+    outline: none;
+  }
+  .v7-form input:disabled, .v7-form select:disabled { opacity: 0.5; }
+  .v7-form option { background-color: rgb(15 23 42); color: rgb(241 245 249); }
+  .v7-form input[type="checkbox"], .v7-form input[type="radio"] { accent-color: rgb(56 189 248); width: 1rem; height: 1rem; }
+}

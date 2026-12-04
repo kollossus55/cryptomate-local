@@ -170,7 +170,7 @@ export default function Workbench() {
   const chart = useMemo(() => (current?.curve || []).map((p) => ({ t: p.t, equity: p.equity })), [current]);
 
   return (
-    <div className="space-y-6 p-4 md:p-6">
+    <div className="v7-form space-y-6 p-4 md:p-6">
       <div className="space-y-1">
         <h1 className="flex items-center gap-2 text-2xl font-bold text-slate-100"><Wrench className="h-6 w-6 text-sky-400" /> Strategy Workbench</h1>
         <p className="text-sm text-slate-400">

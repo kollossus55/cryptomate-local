@@ -153,7 +153,7 @@ export default function Deployments() {
   const totals = all.filter((d) => d.status !== "stopped").reduce((a, d) => ({ capital: a.capital + d.capital, equity: a.equity + d.equity }), { capital: 0, equity: 0 });
 
   return (
-    <div className="space-y-6 p-4 md:p-6">
+    <div className="v7-form space-y-6 p-4 md:p-6">
       <div className="space-y-1">
         <h1 className="flex items-center gap-2 text-2xl font-bold text-slate-100"><Rocket className="h-6 w-6 text-sky-400" /> Deployments</h1>
         <p className="text-sm text-slate-400">

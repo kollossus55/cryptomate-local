@@ -31,7 +31,7 @@ export default function ExchangeKeys() {
   const t = keys.data?.keys?.binance?.testnet;
 
   return (
-    <div className="space-y-6 p-4 md:p-6">
+    <div className="v7-form space-y-6 p-4 md:p-6">
       <div className="space-y-1">
         <h1 className="flex items-center gap-2 text-2xl font-bold text-slate-100"><KeyRound className="h-6 w-6 text-sky-400" /> Exchange keys</h1>
         <p className="text-sm text-slate-400">Binance's test exchange first: real orders with free test money, so the whole order path can be proven before any real money is involved. Real-account keys come in stage 5.</p>

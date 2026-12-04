@@ -70,7 +70,7 @@ export default function Safety() {
   const stopped = (q.data?.deployments || []).filter((d) => d.status === "stopped");
 
   return (
-    <div className="space-y-6 p-4 md:p-6">
+    <div className="v7-form space-y-6 p-4 md:p-6">
       <div className="space-y-1">
         <h1 className="flex items-center gap-2 text-2xl font-bold text-slate-100"><ShieldAlert className="h-6 w-6 text-sky-400" /> Risk &amp; kill switch</h1>
         <p className="text-sm text-slate-400">Every limit here is your choice, and 0 turns it off. Changes take effect on the next check, within a minute.</p>
