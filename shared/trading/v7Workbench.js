@@ -11,16 +11,18 @@
  *   deployments / deployment  list, or one with its fills
  *   pause / resume / stop / deleteDeployment
  *   tick                  runs every running deployment once (the scheduler calls this each minute)
+ *   risk                  kill switch, real-money lock state, every deployment's limits
+ *   kill / release        the kill switch; updateRisk changes one deployment's limits
  *
  * Read-only towards the exchanges (public candles, prices and books) and never places an order.
  */
 import { DEFAULT_HISTORY_DAYS, TF_MS, V7_TIMEFRAMES, loadV7Bars } from './v7Bars.js';
-import { DEFAULT_COSTS, DEFAULT_RISK, V6_TRIAL_COUNT, resolveSettings, runBacktest, scorecard, thinCurve } from './v7Backtest.js';
+import { DEFAULT_COSTS, DEFAULT_RISK, RISK_BOUNDS, V6_TRIAL_COUNT, resolveSettings, runBacktest, scorecard, thinCurve } from './v7Backtest.js';
 import { describeStrategies, getV7Strategy, resolveParams, warmupBars } from './v7Strategies.js';
 import { appendTrial, deleteRun, listRuns, newRunId, readRun, readTrials, saveRun } from './v7Store.js';
 import { createMarketHub } from './v6Exchanges.js';
 import {
-  MIN_ORDER_USD, VENUES, createDeployments, deleteDeployment, listDeploymentRecords, readDeployment, readFills, setStatus, summarise, tickAll,
+  MIN_ORDER_USD, VENUES, createDeployments, readKill, setKill, updateRisk, deleteDeployment, listDeploymentRecords, readDeployment, readFills, setStatus, summarise, tickAll,
 } from './v7Deploy.js';
 
 // The same hub as the V6 functions when one exists, so backoff is shared across the process.
@@ -147,6 +149,20 @@ export async function handleWorkbench(body = {}, opts = {}) {
     case 'deleteDeployment':
       await deleteDeployment(body.id);
       return { deleted: body.id };
+    case 'risk':
+      return {
+        kill: readKill(),
+        // Set read-only by server/functionRuntime.js; missing means locked.
+        realMoneyLocked: globalThis.__CRYPTOMATE_PAPER_LOCK__?.locked !== false,
+        riskBounds: RISK_BOUNDS, defaults: DEFAULT_RISK,
+        deployments: listDeploymentRecords().map(summarise),
+      };
+    case 'kill':
+      return { kill: await setKill({ active: true, flatten: Boolean(body.flatten), reason: body.reason }, { hub, now: opts.now }) };
+    case 'release':
+      return { kill: await setKill({ active: false }, { hub, now: opts.now }) };
+    case 'updateRisk':
+      return { deployment: summarise(await updateRisk(body.id, body.risk || {}, { now: opts.now })) };
     case 'tick': {
       const ticked = await tickAll({ hub, now: opts.now, fetchFn: opts.fetchFn, ids: body.ids });
       const fills = ticked.reduce((a, t) => a + t.fills, 0);

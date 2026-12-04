@@ -25,7 +25,20 @@ import { PERIODS_PER_YEAR, TF_MS } from './v7Bars.js';
 import { getV7Strategy, resolveParams } from './v7Strategies.js';
 
 export const DEFAULT_COSTS = Object.freeze({ feePct: 0.001, slipPct: 0.0005 });
-export const DEFAULT_RISK = Object.freeze({ stopLossPct: 0, takeProfitPct: 0, maxPositionPct: 1, floorPct: 0 });
+/**
+ * Risk settings, all chosen by the user (0 = off). V7 widened these on purpose (user decision,
+ * 2026-12-04): no V6 hard ceilings, only the bounds that keep the numbers meaningful.
+ *   stopLossPct     sell a coin this far below its average cost
+ *   takeProfitPct   sell a coin this far above its average cost
+ *   maxPositionPct  most of the account in one coin
+ *   floorPct        account this far below its start: sell everything and stop for good
+ *   dailyLossPct    account this far below where the UTC day began: sell everything, no buys until tomorrow
+ *   maxOrderUsd     largest single buy, in dollars
+ */
+export const DEFAULT_RISK = Object.freeze({ stopLossPct: 0, takeProfitPct: 0, maxPositionPct: 1, floorPct: 0, dailyLossPct: 0, maxOrderUsd: 0 });
+export const RISK_BOUNDS = Object.freeze({
+  stopLossPct: [0, 0.9], takeProfitPct: [0, 10], maxPositionPct: [0.01, 1], floorPct: [0, 0.95], dailyLossPct: [0, 0.9], maxOrderUsd: [0, 1e7],
+});
 /** V6 research trials (docs/rebuild, frozen 2026-11-16). V7 backtests add to this. */
 export const V6_TRIAL_COUNT = 524;
 const DUST_USD = 0.01;
@@ -40,12 +53,7 @@ export function resolveSettings({ costs = {}, risk = {} } = {}) {
       feePct: clamp(costs.feePct, 0, 0.01, DEFAULT_COSTS.feePct),
       slipPct: clamp(costs.slipPct, 0, 0.02, DEFAULT_COSTS.slipPct),
     },
-    risk: {
-      stopLossPct: clamp(risk.stopLossPct, 0, 0.9, 0),
-      takeProfitPct: clamp(risk.takeProfitPct, 0, 10, 0),
-      maxPositionPct: clamp(risk.maxPositionPct, 0.01, 1, 1),
-      floorPct: clamp(risk.floorPct, 0, 0.95, 0),
-    },
+    risk: Object.fromEntries(Object.entries(RISK_BOUNDS).map(([k, [lo, hi]]) => [k, clamp(risk[k], lo, hi, DEFAULT_RISK[k])])),
   };
 }
 
@@ -128,6 +136,7 @@ export function runBacktest({
   const curve = [];
   let cash = initialEquity;
   let stoppedAt = null;
+  let day = null, dayStart = initialEquity, haltedDay = null, dailyStops = 0, prevEquity = initialEquity;
   let feesPaid = 0, slipPaid = 0, tradedNotional = 0, investedSum = 0;
 
   const yearOf = (t) => new Date(t).getUTCFullYear();
@@ -162,7 +171,7 @@ export function runBacktest({
   }
 
   function buy(t, s, notional, base, reason) {
-    const spend = Math.min(notional, cash / (1 + fee));
+    const spend = Math.min(notional, cash / (1 + fee), risk.maxOrderUsd > 0 ? risk.maxOrderUsd : Infinity);
     if (!(spend >= 1)) return;
     const price = base * (1 + slip);
     const qty = spend / price;
@@ -223,6 +232,9 @@ export function runBacktest({
     for (const s of opened) lastClose.set(s, series.get(s)[idx(s)].c);
     const equity = equityNow();
     curve.push({ t: T, equity });
+    const today = Math.floor(T / 86400000);
+    if (today !== day) { day = today; dayStart = prevEquity; }
+    prevEquity = equity;
     investedSum += equity > 0 ? (equity - cash) / equity : 0;
 
     // 4. drawdown floor
@@ -230,6 +242,15 @@ export function runBacktest({
       stoppedAt = T;
       pending.clear();
       for (const s of pos.keys()) pending.set(s, { w: 0, equity, reason: 'drawdown floor' });
+    }
+
+    // 4b. daily loss stop: sell everything, no buys for the rest of the UTC day
+    if (stoppedAt == null && risk.dailyLossPct > 0 && haltedDay !== day && equity <= dayStart * (1 - risk.dailyLossPct)) {
+      haltedDay = day;
+      dailyStops++;
+      pending.clear();
+      for (const s of pos.keys()) pending.set(s, { w: 0, equity, reason: 'daily loss stop' });
+      continue;
     }
 
     // 5. decide at the close (nothing decided at the last bar could fill)
@@ -244,9 +265,11 @@ export function runBacktest({
     const weights = targetWeights({ targets, traded, blocked, maxPositionPct: risk.maxPositionPct });
     const values = new Map(traded.map((s) => [s, (pos.get(s)?.qty ?? 0) * (lastClose.get(s) ?? 0)]));
     const changes = new Set(ordersFor({ weights, values, equity, minTradePct }).map((o) => o.symbol));
+    const halted = haltedDay === day;
     for (const s of traded) {
-      if (changes.has(s)) pending.set(s, { w: weights[s], equity });
-      else pending.delete(s);
+      // While the daily stop is on, only sells go through.
+      if (changes.has(s) && !(halted && weights[s] * equity > (values.get(s) ?? 0))) pending.set(s, { w: weights[s], equity });
+      else if (!halted || !pending.get(s)?.reason) pending.delete(s);
     }
   }
 
@@ -285,7 +308,7 @@ export function runBacktest({
       avgInvested: investedSum / curve.length,
       stopLosses: closed.filter((c) => c.reason === 'stop-loss').length,
       takeProfits: closed.filter((c) => c.reason === 'take-profit').length,
-      floorHit: stoppedAt,
+      floorHit: stoppedAt, dailyStops,
       profitBySymbol: bySymbol, profitByYear: byYear,
       topCoin: topCoin.key, topCoinShare: topCoin.share, topYear: topYear.key, topYearShare: topYear.share,
     },

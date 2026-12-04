@@ -394,6 +394,100 @@ test('workbench: deploy from a saved run to several exchanges, pause, stop, dele
   assert.strictEqual((await handleWorkbench({ action: 'deployments' }, { hub })).deployments.length, 1);
 }));
 
+
+// ---------- risk settings and kill switch (stage 3) ----------
+
+test('resolveSettings: daily loss and max order are clamped, 0 means off', () => {
+  const { risk } = resolveSettings({ risk: { dailyLossPct: 2, maxOrderUsd: -5 } });
+  assert.strictEqual(risk.dailyLossPct, 0.9);
+  assert.strictEqual(risk.maxOrderUsd, 0);
+  assert.strictEqual(resolveSettings({}).risk.dailyLossPct, 0);
+});
+
+test('backtest: max order caps each buy', () => {
+  const r = runBacktest({ strategy: getV7Strategy('buy_hold'), params: { symbols: ['BTCUSDT'] }, bars: new Map([['BTCUSDT', bars([100, 100, 100, 100])]]), tf: '1h', costs: NO_COST, risk: { ...DEFAULT_RISK, maxOrderUsd: 300 } });
+  assert.ok(Math.abs(r.fills[0].qty * r.fills[0].price - 300) < 1e-6);
+});
+
+test('backtest: daily loss stop sells at the next open, then no buys until the next UTC day', () => {
+  // 1h bars from midnight; the trend stays on, a 12% drop at 05:00 trips a 10% daily stop.
+  const closes = Array.from({ length: 48 }, (_, i) => (i >= 5 && i < 8 ? 88 : 100 + i * 0.01));
+  const r = runBacktest({ strategy: getV7Strategy('buy_hold'), params: { symbols: ['BTCUSDT'] }, bars: new Map([['BTCUSDT', bars(closes)]]), tf: '1h', costs: NO_COST, risk: { ...DEFAULT_RISK, dailyLossPct: 0.10 } });
+  const stop = r.fills.find((f) => f.reason === 'daily loss stop');
+  assert.ok(stop, 'stopped for the day');
+  assert.strictEqual(stop.t, T0 + 6 * H);
+  assert.strictEqual(r.summary.dailyStops, 1);
+  // buy_hold only buys on its first bar, so it stays in cash afterwards.
+  assert.strictEqual(r.fills.filter((f) => f.side === 'buy').length, 1);
+
+  const r2 = runBacktest({ strategy: getV7Strategy('sma_trend'), params: { symbols: ['BTCUSDT'], len: 3 }, bars: new Map([['BTCUSDT', bars(closes)]]), tf: '1h', costs: NO_COST, risk: { ...DEFAULT_RISK, dailyLossPct: 0.10 } });
+  const stopAt = r2.fills.find((f) => f.reason === 'daily loss stop')?.t;
+  assert.ok(stopAt);
+  const rebuy = r2.fills.find((f) => f.side === 'buy' && f.t > stopAt);
+  assert.ok(rebuy, 'buys again later');
+  assert.ok(rebuy.t >= T0 + 24 * H, `re-bought at hour ${(rebuy.t - T0) / H}, before the next day`);
+});
+
+test('deployment: daily loss stop sells everything and blocks buys until the next UTC day', () => inTemp(async () => {
+  const ms = TF_MS['1h'];
+  const t0 = Date.UTC(2025, 5, 1);
+  const closes = Array.from({ length: 450 }, (_, i) => 100 + i * 0.1);
+  const fake = fakeBinance(closes, { t0, ms });
+  const day0 = Date.UTC(2025, 5, 17); // bar 384 opens at 00:00 on 17 June
+  const at = (h) => day0 + h * ms + 30_000;
+  const prices = { BTCUSDT: closes[384] };
+  const hub = fakeHub(prices);
+  const d = newDeployment({ strategyId: 'sma_trend', params: { symbols: 'BTC', len: 20 }, tf: '1h', venue: 'binance', capital: 500, risk: { dailyLossPct: 0.05 }, now: at(1) });
+  await tickDeployment(d, { hub, now: at(1), fetchFn: fake.fn });
+  assert.ok(d.positions.BTCUSDT, 'bought');
+  prices.BTCUSDT *= 0.92;
+  await tickDeployment(d, { hub, now: at(1) + 60_000, fetchFn: fake.fn });
+  assert.ok(!d.positions.BTCUSDT, 'sold on the daily stop');
+  assert.ok(d.recentFills.some((f) => f.reason === 'daily loss stop'));
+  prices.BTCUSDT = closes[390];
+  await tickDeployment(d, { hub, now: at(6), fetchFn: fake.fn });
+  assert.ok(!d.positions.BTCUSDT, 'no buys later the same day');
+  prices.BTCUSDT = closes[409];
+  await tickDeployment(d, { hub, now: at(25), fetchFn: fake.fn });
+  assert.ok(d.positions.BTCUSDT, 'buys again the next day');
+}));
+
+test('kill switch: pauses and can sell everything; nothing ticks, starts or resumes until released', () => inTemp(async () => {
+  const ms = TF_MS['1d'];
+  const t0 = Date.UTC(2024, 0, 1);
+  const closes = wave(400, 100, 0.2, 60, 0.001);
+  const fake = fakeBinance(closes, { t0, ms });
+  const now = t0 + 400 * ms + 60_000;
+  const hub = fakeHub({ BTCUSDT: closes.at(-1) });
+  const { deployments: [a] } = await handleWorkbench({ action: 'deploy', strategyId: 'buy_hold', tf: '1d', params: { symbols: 'BTC' }, venues: ['binance'], capital: 200 }, { now, hub });
+  await handleWorkbench({ action: 'tick' }, { now, fetchFn: fake.fn, hub });
+  assert.ok(readDeployment(a.id).positions.BTCUSDT);
+  const { kill } = await handleWorkbench({ action: 'kill', flatten: true, reason: 'test' }, { now, hub });
+  assert.strictEqual(kill.active, true);
+  const after = readDeployment(a.id);
+  assert.strictEqual(after.status, 'paused');
+  assert.strictEqual(Object.keys(after.positions).length, 0);
+  assert.deepStrictEqual((await handleWorkbench({ action: 'tick' }, { now: now + ms, fetchFn: fake.fn, hub })).ticked, []);
+  await assert.rejects(handleWorkbench({ action: 'deploy', strategyId: 'buy_hold', venues: ['okx'], capital: 200 }, { now, hub }), /kill switch is on/);
+  await assert.rejects(handleWorkbench({ action: 'resume', id: a.id }, { now, hub }), /kill switch is on/);
+  const risk = await handleWorkbench({ action: 'risk' }, { hub });
+  assert.strictEqual(risk.kill.active, true);
+  assert.strictEqual(risk.realMoneyLocked, true);
+  await handleWorkbench({ action: 'release' }, { now, hub });
+  assert.strictEqual(readDeployment(a.id).status, 'running');
+}));
+
+test('updateRisk: changes a running deployment, notes it, refuses a stopped one', () => inTemp(async () => {
+  const hub = fakeHub({ BTCUSDT: 100 });
+  const { deployments: [a] } = await handleWorkbench({ action: 'deploy', strategyId: 'buy_hold', tf: '1d', params: { symbols: 'BTC' }, venues: ['binance'], capital: 200 }, { hub });
+  const { deployment } = await handleWorkbench({ action: 'updateRisk', id: a.id, risk: { stopLossPct: 0.08, dailyLossPct: 0.03 } }, { hub });
+  assert.strictEqual(deployment.risk.stopLossPct, 0.08);
+  assert.strictEqual(deployment.risk.dailyLossPct, 0.03);
+  assert.match(readDeployment(a.id).notes.at(-1).text, /Risk changed/);
+  await handleWorkbench({ action: 'stop', id: a.id }, { hub });
+  await assert.rejects(handleWorkbench({ action: 'updateRisk', id: a.id, risk: {} }, { hub }), /stopped/);
+}));
+
 for (const p of pending) await p();
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

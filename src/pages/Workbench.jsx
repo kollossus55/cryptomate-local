@@ -126,7 +126,7 @@ export default function Workbench() {
   const [to, setTo] = useState(isoDay(Date.now()));
   const [equity, setEquity] = useState(10000);
   const [costs, setCosts] = useState({ feePct: 0.1, slipPct: 0.05 });
-  const [risk, setRisk] = useState({ stopLossPct: 0, takeProfitPct: 0, maxPositionPct: 100, floorPct: 0 });
+  const [risk, setRisk] = useState({ stopLossPct: 0, takeProfitPct: 0, maxPositionPct: 100, floorPct: 0, dailyLossPct: 0, maxOrderUsd: 0 });
   const [current, setCurrent] = useState(null);
 
   useEffect(() => {
@@ -144,7 +144,7 @@ export default function Workbench() {
     mutationFn: () => call({
       action: "backtest", strategyId, tf, params, from, to: `${to}T23:59:59Z`, initialEquity: Number(equity),
       costs: { feePct: costs.feePct / 100, slipPct: costs.slipPct / 100 },
-      risk: { stopLossPct: risk.stopLossPct / 100, takeProfitPct: risk.takeProfitPct / 100, maxPositionPct: risk.maxPositionPct / 100, floorPct: risk.floorPct / 100 },
+      risk: { stopLossPct: risk.stopLossPct / 100, takeProfitPct: risk.takeProfitPct / 100, maxPositionPct: risk.maxPositionPct / 100, floorPct: risk.floorPct / 100, dailyLossPct: risk.dailyLossPct / 100, maxOrderUsd: Number(risk.maxOrderUsd) },
     }),
     onSuccess: (d) => { setCurrent(d.run); qc.invalidateQueries({ queryKey: ["v7"] }); },
   });
@@ -205,6 +205,8 @@ export default function Workbench() {
                 <Field label="Take-profit (%)"><Input type="number" step="0.5" className="bg-slate-950 border-slate-700" value={risk.takeProfitPct} onChange={(e) => setRisk((r) => ({ ...r, takeProfitPct: e.target.value }))} /></Field>
                 <Field label="Max per coin (%)"><Input type="number" step="5" className="bg-slate-950 border-slate-700" value={risk.maxPositionPct} onChange={(e) => setRisk((r) => ({ ...r, maxPositionPct: e.target.value }))} /></Field>
                 <Field label="Drawdown floor (%)"><Input type="number" step="5" className="bg-slate-950 border-slate-700" value={risk.floorPct} onChange={(e) => setRisk((r) => ({ ...r, floorPct: e.target.value }))} /></Field>
+                <Field label="Daily loss stop (%)"><Input type="number" step="1" className="bg-slate-950 border-slate-700" value={risk.dailyLossPct} onChange={(e) => setRisk((r) => ({ ...r, dailyLossPct: e.target.value }))} /></Field>
+                <Field label="Max order ($)"><Input type="number" step="10" className="bg-slate-950 border-slate-700" value={risk.maxOrderUsd} onChange={(e) => setRisk((r) => ({ ...r, maxOrderUsd: e.target.value }))} /></Field>
               </div>
             </div>
             <Button className="w-full" onClick={() => run.mutate()} disabled={run.isPending || !strategy}>
@@ -241,6 +243,7 @@ export default function Workbench() {
                     Buy-and-hold of the same coins: {pct(current.scorecard.benchmark.totalReturn)}, Sharpe {num(current.scorecard.benchmark.sharpe)}, worst drawdown {plain(current.scorecard.benchmark.maxDrawdown)}.
                     {s.stopLosses + s.takeProfits > 0 && ` Stops hit: ${s.stopLosses}, take-profits: ${s.takeProfits}.`}
                     {s.floorHit && ` Drawdown floor hit on ${format(s.floorHit, "d MMM yyyy")}; trading stopped.`}
+                    {s.dailyStops > 0 && ` Daily loss stop hit ${s.dailyStops} time${s.dailyStops === 1 ? "" : "s"}.`}
                   </div>
                   <div className="h-64">
                     <ResponsiveContainer width="100%" height="100%">

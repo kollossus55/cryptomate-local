@@ -61,7 +61,7 @@ function Detail({ id, onClose }) {
               {d.params.symbols.map(coin).join(", ")} · fee {(d.feePct * 100).toFixed(2)}% · started {format(d.createdAt, "d MMM yyyy HH:mm")} · {d.decisions} decisions{d.missedBars ? `, ${d.missedBars} bars missed while the app was off` : ""}
             </p>
             <p className="text-xs text-slate-500">
-              Risk: stop-loss {d.risk.stopLossPct ? plain(d.risk.stopLossPct) : "off"}, take-profit {d.risk.takeProfitPct ? plain(d.risk.takeProfitPct) : "off"}, max per coin {plain(d.risk.maxPositionPct, 0)}, drawdown floor {d.risk.floorPct ? plain(d.risk.floorPct, 0) : "off"}
+              Risk: stop-loss {d.risk.stopLossPct ? plain(d.risk.stopLossPct) : "off"}, take-profit {d.risk.takeProfitPct ? plain(d.risk.takeProfitPct) : "off"}, max per coin {plain(d.risk.maxPositionPct, 0)}, drawdown floor {d.risk.floorPct ? plain(d.risk.floorPct, 0) : "off"}, daily loss stop {d.risk.dailyLossPct ? plain(d.risk.dailyLossPct) : "off"}, max order {d.risk.maxOrderUsd ? money(d.risk.maxOrderUsd, 0) : "off"}{d.haltedDay ? ` · daily stop hit ${d.haltedDay}` : ""} · <Link className="text-sky-400 underline" to={createPageUrl("Safety")}>edit limits</Link>
             </p>
           </div>
           <Button size="sm" variant="ghost" onClick={onClose}>Close</Button>
@@ -134,6 +134,7 @@ export default function Deployments() {
   const qc = useQueryClient();
   const list = useQuery({ queryKey: ["v7", "deployments"], queryFn: () => call({ action: "deployments" }), refetchInterval: 30_000 });
   const venues = useQuery({ queryKey: ["v7", "venues"], queryFn: () => call({ action: "venues" }) });
+  const risk = useQuery({ queryKey: ["v7", "risk"], queryFn: () => call({ action: "risk" }), refetchInterval: 30_000 });
   const [open, setOpen] = useState(null);
   const [venue, setVenue] = useState("all");
   const [err, setErr] = useState(null);
@@ -172,6 +173,11 @@ export default function Deployments() {
           {running.length} running · paper capital {money(totals.capital, 0)} · now {money(totals.equity)} <span className={pnlCls(totals.equity - totals.capital)}>({pct(totals.capital ? totals.equity / totals.capital - 1 : 0)})</span>
         </span>
       </div>
+      {risk.data?.kill?.active && (
+        <div className="rounded-md border border-red-700 bg-red-950/40 p-3 text-sm text-red-200">
+          The kill switch is on: every deployment is paused. Release it on the <Link className="underline" to={createPageUrl("Safety")}>Risk &amp; kill switch</Link> page.
+        </div>
+      )}
       {(err || list.error) && <div className="rounded-md border border-red-800 bg-red-950/40 p-3 text-sm text-red-300">{err || errText(list.error)}</div>}
 
       {all.length === 0 && !list.isLoading && (

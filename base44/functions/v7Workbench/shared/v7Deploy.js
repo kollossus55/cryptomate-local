@@ -8,7 +8,8 @@
  * Every tick (once a minute from the scheduler, or "Run now"):
  *   1. held coins are marked at that exchange's live price
  *   2. stop-loss / take-profit, if set, sell at that exchange's order book
- *   3. the drawdown floor, if set, sells everything and stops the deployment
+ *   3. the drawdown floor, if set, sells everything and stops the deployment; the daily
+ *      loss stop, if set, sells everything and allows no buys until the next UTC day
  *   4. when a new bar has closed, the strategy decides on it (the same decide() and
  *      target rules as the backtester) and the orders fill against that exchange's
  *      live order book, with its taker fee
@@ -19,6 +20,9 @@
  *
  * Paper only. Nothing here can place a real order: there is no signed request in this
  * file, and mode 'live' is refused until phase 5.
+ *
+ * The kill switch (data/v7/kill.json) pauses every running deployment at once, and can
+ * also sell everything. While it is on, nothing ticks, starts or resumes.
  *
  * Storage, under data/v7/deployments/:
  *   <id>.json         the deployment and its account
@@ -163,7 +167,7 @@ async function fillAtBook(d, hub, now, { symbol, side, qty, notional, reason }) 
     if (!pos) return null;
     r = walkBook(book.bids, { qty: Math.min(qty, pos.qty) });
   } else {
-    const spend = Math.min(notional, d.cash / (1 + d.feePct));
+    const spend = Math.min(notional, d.cash / (1 + d.feePct), d.risk.maxOrderUsd > 0 ? d.risk.maxOrderUsd : Infinity);
     if (!(spend >= MIN_ORDER_USD)) {
       note(d, now, `${symbol}: buy of $${spend.toFixed(2)} skipped, below the $${MIN_ORDER_USD} minimum order`);
       return null;
@@ -218,16 +222,17 @@ export function latestClosedBar(tf, now) {
 }
 
 async function sellAll(d, hub, now, reason) {
+  d.lastSellAllFills = 0;
   for (const s of Object.keys(d.positions)) {
     try {
-      await fillAtBook(d, hub, now, { symbol: s, side: 'sell', qty: d.positions[s].qty, reason });
+      if (await fillAtBook(d, hub, now, { symbol: s, side: 'sell', qty: d.positions[s].qty, reason })) d.lastSellAllFills++;
     } catch (e) {
       note(d, now, `${s}: could not sell (${e.message}); will retry on the next tick`);
     }
   }
 }
 
-async function decide(d, strategy, hub, now, fetchFn) {
+async function decide(d, strategy, hub, now, fetchFn, noBuys = false) {
   const ms = TF_MS[d.tf];
   const bar = latestClosedBar(d.tf, now);
   if (d.lastDecisionBar != null && bar <= d.lastDecisionBar) return [];
@@ -273,6 +278,7 @@ async function decide(d, strategy, hub, now, fetchFn) {
   const fills = [];
   for (const o of orders) {
     try {
+      if (o.diff > 0 && noBuys) continue; // daily loss stop: sells only until tomorrow
       const f = o.diff < 0
         ? await fillAtBook(d, hub, now, { symbol: o.symbol, side: 'sell', qty: o.w === 0 ? d.positions[o.symbol].qty : -o.diff / (d.lastPrices[o.symbol] || bars.get(o.symbol).at(-1).c), reason: 'signal' })
         : await fillAtBook(d, hub, now, { symbol: o.symbol, side: 'buy', notional: o.diff, reason: 'signal' });
@@ -291,6 +297,7 @@ async function decide(d, strategy, hub, now, fetchFn) {
 export async function tickDeployment(d, { hub, now = Date.now(), fetchFn } = {}) {
   if (d.status !== 'running') return d;
   const strategy = getV7Strategy(d.strategyId);
+  d.risk = resolveSettings({ risk: d.risk }).risk; // fills in settings added after it was created
   let fills = 0;
   try {
     // 1. mark held coins
@@ -318,8 +325,18 @@ export async function tickDeployment(d, { hub, now = Date.now(), fetchFn } = {})
         }
       }
     }
-    // 3. drawdown floor
+    // 3. drawdown floor, then the daily loss stop
     let equity = equityOf(d);
+    const today = new Date(now).toISOString().slice(0, 10);
+    if (d.dayKey !== today) { d.dayKey = today; d.dayStartEquity = equity; }
+    const halted = d.haltedDay === today;
+    if (!halted && d.risk.dailyLossPct > 0 && !(d.risk.floorPct > 0 && equity <= d.capital * (1 - d.risk.floorPct)) && equity <= d.dayStartEquity * (1 - d.risk.dailyLossPct)) {
+      d.haltedDay = today;
+      d.dailyStops = (d.dailyStops || 0) + 1;
+      note(d, now, `Daily loss stop: equity $${equity.toFixed(2)} is ${(100 * (1 - equity / d.dayStartEquity)).toFixed(1)}% below today's start; sold everything, no buys until tomorrow (UTC)`);
+      await sellAll(d, hub, now, 'daily loss stop');
+      fills += d.lastSellAllFills || 0;
+    }
     if (d.risk.floorPct > 0 && equity <= d.capital * (1 - d.risk.floorPct)) {
       await sellAll(d, hub, now, 'drawdown floor');
       if (!Object.keys(d.positions).length) {
@@ -330,7 +347,7 @@ export async function tickDeployment(d, { hub, now = Date.now(), fetchFn } = {})
       }
     } else {
       // 4. the strategy, once per closed bar
-      fills += (await decide(d, strategy, hub, now, fetchFn)).length;
+      fills += (await decide(d, strategy, hub, now, fetchFn, d.haltedDay === today)).length;
     }
     // 5. record
     equity = equityOf(d);
@@ -349,9 +366,74 @@ export async function tickDeployment(d, { hub, now = Date.now(), fetchFn } = {})
   return d;
 }
 
+// ---------- kill switch ----------
+
+const killFile = () => path.join(v7DataRoot(), 'kill.json');
+
+export function readKill() {
+  try { return existsSync(killFile()) ? JSON.parse(readFileSync(killFile(), 'utf8')) : { active: false }; } catch { return { active: true, reason: 'kill.json unreadable: treated as on' }; }
+}
+
+function writeKill(k) {
+  mkdirSync(v7DataRoot(), { recursive: true });
+  writeFileSync(`${killFile()}.tmp`, JSON.stringify(k));
+  renameSync(`${killFile()}.tmp`, killFile());
+}
+
+function refuseWhileKilled() {
+  if (readKill().active) throw new Error('The kill switch is on. Release it on the Risk page first.');
+}
+
+/**
+ * On: pauses every running deployment (marked pausedByKill) and, with flatten, sells
+ * everything in every deployment that is not stopped. Off: resumes the ones it paused.
+ */
+export const setKill = ({ active, flatten = false, reason = '' }, { hub, now = Date.now() } = {}) => withLock(async () => {
+  const records = listDeploymentRecords();
+  const changed = [];
+  if (active) {
+    for (const d of records) {
+      if (d.status === 'stopped') continue;
+      if (d.status === 'running') { d.status = 'paused'; d.pausedByKill = true; }
+      if (flatten) await sellAll(d, hub, now, 'kill switch');
+      note(d, now, `Kill switch on${flatten ? ': sold everything' : ''}${reason ? ` (${reason})` : ''}`);
+      d.equity = equityOf(d);
+      writeDeployment(d);
+      changed.push(d.id);
+    }
+    const unsold = flatten ? records.filter((d) => d.status !== 'stopped' && Object.keys(readDeployment(d.id).positions).length).map((d) => d.id) : [];
+    writeKill({ active: true, at: now, reason: String(reason).slice(0, 200), flattened: flatten, paused: changed, unsold });
+    return { ...readKill(), changed };
+  }
+  for (const d of records) {
+    if (!d.pausedByKill) continue;
+    d.pausedByKill = false;
+    if (d.status === 'paused') d.status = 'running';
+    note(d, now, 'Kill switch released: resumed');
+    writeDeployment(d);
+    changed.push(d.id);
+  }
+  writeKill({ active: false, releasedAt: now });
+  return { ...readKill(), changed };
+});
+
+/** New risk settings for a deployment that is not stopped. Takes effect on the next tick. */
+export const updateRisk = (id, risk, { now = Date.now() } = {}) => withLock(() => {
+  const d = readDeployment(id);
+  if (!d) throw new Error('Deployment not found');
+  if (d.status === 'stopped') throw new Error('This deployment is stopped for good');
+  const before = resolveSettings({ risk: d.risk }).risk;
+  d.risk = resolveSettings({ risk: { ...before, ...risk } }).risk;
+  const changes = Object.keys(d.risk).filter((k) => d.risk[k] !== before[k]).map((k) => `${k} ${before[k]} → ${d.risk[k]}`);
+  if (changes.length) note(d, now, `Risk changed: ${changes.join(', ')}`);
+  writeDeployment(d);
+  return d;
+});
+
 // ---------- actions (each under the lock) ----------
 
 export const createDeployments = (input, { now = Date.now() } = {}) => withLock(() => {
+  refuseWhileKilled();
   const venues = [...new Set(Array.isArray(input.venues) ? input.venues : [input.venue])].filter(Boolean);
   if (!venues.length) throw new Error('Choose at least one exchange');
   const existing = listDeploymentRecords().length;
@@ -365,8 +447,10 @@ export const setStatus = (id, status, { hub, now = Date.now() } = {}) => withLoc
   const d = readDeployment(id);
   if (!d) throw new Error('Deployment not found');
   if (d.status === 'stopped') throw new Error('This deployment is stopped for good; start a new one instead');
+  if (status === 'running') refuseWhileKilled();
   if (status === 'paused' || status === 'running') {
     d.status = status;
+    d.pausedByKill = false;
     note(d, now, status === 'paused' ? 'paused: holds its coins, no new decisions or stops' : 'resumed');
   } else if (status === 'stopped') {
     await sellAll(d, hub, now, 'stopped by you');
@@ -398,6 +482,7 @@ export const deleteDeployment = (id) => withLock(() => {
 /** Ticks every running deployment (or the ids given). */
 export const tickAll = ({ hub, now = Date.now(), fetchFn, ids } = {}) => withLock(async () => {
   const out = [];
+  if (readKill().active) return out;
   for (const d of listDeploymentRecords()) {
     if (d.status !== 'running' || (ids && !ids.includes(d.id))) continue;
     await tickDeployment(d, { hub, now, fetchFn });

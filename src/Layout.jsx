@@ -2,7 +2,7 @@ import React, { useState, useEffect } from "react";
 import { Link } from "react-router-dom";
 import { createPageUrl } from "./components/utils";
 import { base44 } from "@/api/base44Client";
-import { TrendingUp, History, LogOut, User, Sparkles, Bell, Shield, Activity, Brain, Target, Scan, Cpu, Lock, Users, FlaskConical, Gauge, Layers, ListChecks, ShieldAlert, Network, KeyRound, ChevronDown, Wrench, Rocket } from "lucide-react";
+import { TrendingUp, History, LogOut, User, Sparkles, Bell, Shield, Activity, Brain, Target, Scan, Cpu, Lock, Users, FlaskConical, Gauge, Layers, ListChecks, ShieldAlert, Network, KeyRound, ChevronDown, Wrench, Rocket, Power } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -22,6 +22,7 @@ const NAV_GROUPS = [
   { label: "V7", items: [
     { name: "Workbench", path: "Workbench", icon: Wrench },
     { name: "Deployments", path: "Deployments", icon: Rocket },
+    { name: "Risk & kill switch", path: "Safety", icon: Power },
   ]},
   { label: "V6", items: [
     { name: "Mission Control", path: "MissionControl", icon: Gauge },
