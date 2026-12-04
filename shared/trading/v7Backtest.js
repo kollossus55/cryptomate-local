@@ -255,6 +255,8 @@ export function runBacktest({
     const ctx = {
       t: T, step: k - start, tf, params, prep, idx,
       held: (s) => (pos.get(s)?.qty ?? 0) > 0,
+      // The coin's share of the account at this close, 0..1.
+      weight: (s) => (equity > 0 ? ((pos.get(s)?.qty ?? 0) * (lastClose.get(s) ?? 0)) / equity : 0),
       equity,
     };
     const targets = strategy.decide(ctx);

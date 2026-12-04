@@ -405,6 +405,7 @@ async function decide(d, strategy, ctx, now, fetchFn, noBuys = false) {
   const targets = strategy.decide({
     t: bar, step: Math.round((bar - d.startBar) / ms), tf: d.tf, params: p, prep, idx,
     held: (s) => (d.positions[s]?.qty ?? 0) > 0, equity,
+    weight: (s) => (equity > 0 ? ((d.positions[s]?.qty ?? 0) * (d.lastPrices[s] ?? bars.get(s)?.at(-1)?.c ?? 0)) / equity : 0),
   });
   d.lastDecisionBar = bar;
   d.decisions++;

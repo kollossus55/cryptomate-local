@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { configureV7Bars, refreshBars, readCachedBars, TF_MS } from '../shared/trading/v7Bars.js';
-import { sma, rsi, priorMax, priorMin, roc, V7_STRATEGIES, getV7Strategy, resolveParams } from '../shared/trading/v7Strategies.js';
+import { sma, rsi, priorMax, priorMin, roc, emaFinite, atr, V7_STRATEGIES, getV7Strategy, resolveParams } from '../shared/trading/v7Strategies.js';
 import { runBacktest, resolveSettings, neighbours, DEFAULT_RISK } from '../shared/trading/v7Backtest.js';
 import { handleWorkbench } from '../shared/trading/v7Workbench.js';
 import { readTrials } from '../shared/trading/v7Store.js';
@@ -190,7 +190,8 @@ test('neighbours: one step either side, inside the limits', () => {
 // ---------- candle cache and workbench actions (fake exchange) ----------
 
 function fakeBinance(closes, { t0, ms }) {
-  const rows = closes.map((c, i) => [t0 + i * ms, String(c), String(c * 1.01), String(c * 0.99), String(c), '1', 0, String(c)]);
+  // Same candles as bars(): open = previous close, high/low 1% around.
+  const rows = bars(closes, { t0, ms }).map((b) => [b.t, String(b.o), String(b.h), String(b.l), String(b.c), '1', 0, String(b.c)]);
   let calls = 0;
   const fn = async (url) => {
     calls++;
@@ -663,6 +664,86 @@ test('test exchange: a lost answer is settled from Binance next tick; a short ac
   assert.strictEqual(t.reconciliation.ok, false);
   assert.strictEqual(readDeployment(a.id).status, 'paused');
   assert.match(t.logLine, /BTC short/);
+}));
+
+
+// ---------- added strategies ----------
+
+const NEW_IDS = ['macd_trend', 'ema_cross', 'atr_breakout', 'dca_dip', 'grid_range', 'rsi_momentum'];
+
+test('indicators: EMA from the first finite values, Wilder ATR', () => {
+  const e = emaFinite([NaN, NaN, 1, 2, 3, 4], 2);
+  assert.ok(Number.isNaN(e[2]));
+  assert.strictEqual(e[3], 1.5);
+  assert.ok(Math.abs(e[4] - 2.5) < 1e-12);
+  const c = Array(30).fill(100);
+  const a = atr(c.map((x) => x + 1), c.map((x) => x - 1), c, 14);
+  assert.ok(Number.isNaN(a[13]));
+  assert.ok(Math.abs(a[29] - 2) < 1e-12);
+});
+
+test('added strategies: all in the library, each trades on a swinging market', () => {
+  for (const id of NEW_IDS) {
+    const strat = getV7Strategy(id);
+    const params = resolveParams(strat, { symbols: 'BTC' });
+    const r = runBacktest({ strategy: strat, params, bars: new Map([['BTCUSDT', bars(wave(1500, 100, 0.25, 120))]]), tf: '1h', costs: NO_COST });
+    const buys = r.fills.filter((f) => f.side === 'buy').length, sells = r.fills.filter((f) => f.side === 'sell').length;
+    assert.ok(buys > 0, `${id} never bought`);
+    if (id === 'dca_dip') assert.strictEqual(sells, 0, 'dca_dip sold');
+    else assert.ok(sells > 0, `${id} never sold`);
+  }
+});
+
+test('grid: fully invested at the bottom of the band, cash at the top, steps between', () => {
+  const g = getV7Strategy('grid_range');
+  const p = resolveParams(g, { symbols: 'BTC', len: 10, width: 10, levels: 5 });
+  const at = (last) => {
+    const c = [...Array(20).fill(100), last];
+    const prep = g.prepare(new Map([['BTCUSDT', bars(c)]]), p, { periodsPerYear: 8760 });
+    return g.decide({ step: 0, params: p, prep, idx: () => c.length - 1, held: () => false, weight: () => 0 }).BTCUSDT;
+  };
+  assert.strictEqual(at(70), 1);
+  assert.strictEqual(at(130), 0);
+  const mid = at(100);
+  assert.ok(mid > 0 && mid < 1);
+});
+
+test('dca: buys a slice each interval and never trims a coin that has grown', () => {
+  const d = getV7Strategy('dca_dip');
+  const p = resolveParams(d, { symbols: 'BTC, ETH', every: 1, slice: 5, dipSlice: 0 });
+  const c = Array(40).fill(100);
+  const prep = d.prepare(new Map([['BTCUSDT', bars(c)], ['ETHUSDT', bars(c)]]), p, {});
+  const t = d.decide({ step: 0, params: p, prep, idx: () => 39, held: () => true, weight: (s) => (s === 'BTCUSDT' ? 0.8 : 0.1) });
+  assert.strictEqual(t.BTCUSDT, 0.8, 'left alone above its half');
+  assert.ok(Math.abs(t.ETHUSDT - 0.15) < 1e-12);
+  assert.strictEqual(d.decide({ step: 1, params: { ...p, every: 2 }, prep, idx: () => 39, held: () => true, weight: () => 0.1 }), null);
+});
+
+test('added strategies: deployment decisions match the backtest bar for bar', () => inTemp(async () => {
+  const ms = TF_MS['1h'];
+  const t0 = Date.UTC(2025, 5, 1);
+  const closes = wave(900, 100, 0.25, 60);
+  const fake = fakeBinance(closes, { t0, ms });
+  const startBar = 500;
+  for (const id of NEW_IDS) {
+    const strat = getV7Strategy(id);
+    const params = resolveParams(strat, { symbols: 'BTC' });
+    const prices = { BTCUSDT: 0 };
+    const hub = { async ticker(s) { return { price: prices[s] }; }, async book(s) { const q = prices[s]; return { bids: [[q, 1e12]], asks: [[q, 1e12]] }; } };
+    const d = newDeployment({ strategyId: id, params, tf: '1h', venue: 'binance', capital: 1000, feePct: 0, now: t0 });
+    const live = [];
+    // The backtest makes no decision on its final bar (nothing could fill), so stop one short.
+    for (let i = startBar; i < 899; i++) {
+      prices.BTCUSDT = closes[i];
+      const before = d.recentFills.length;
+      await tickDeployment(d, { hub, now: t0 + (i + 1) * ms + 30_000, fetchFn: fake.fn });
+      for (const f of d.recentFills.slice(before)) live.push(`${i}:${f.side}`);
+    }
+    const bt = runBacktest({ strategy: strat, params, bars: new Map([['BTCUSDT', bars(closes, { t0, ms })]]), tf: '1h', from: t0 + startBar * ms, costs: NO_COST });
+    const fromBt = bt.fills.map((f) => `${Math.round((f.t - t0) / ms) - 1}:${f.side}`);
+    assert.ok(live.length >= 1, `${id}: no live fills`);
+    assert.deepStrictEqual(live, fromBt, `${id}: live ${live.join(" ")} / backtest ${fromBt.join(" ")}`);
+  }
 }));
 
 for (const p of pending) await p();

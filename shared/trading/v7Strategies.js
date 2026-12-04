@@ -10,6 +10,9 @@
  *   decide(ctx)       target weights { SYMBOL: 0..1 } at a bar's close, or null to keep
  *                     the current holdings unchanged
  *
+ * decide's ctx: t, step, tf, params, prep, idx(s), held(s), weight(s) (the coin's share of
+ * the account now, 0..1), equity.
+ *
  * Causal means: the value at index i uses bars 0..i only. The backtester calls decide
  * once per bar with ctx.idx(symbol) = that symbol's last closed bar, and a test re-runs
  * every strategy on truncated data to prove no decision changes (no lookahead).
@@ -116,7 +119,41 @@ export function realisedVol(closes, n, periodsPerYear) {
   return out;
 }
 
-export const INDICATORS = Object.freeze({ sma, ema, rsi, priorMax, priorMin, roc, rollingStd, realisedVol });
+/** EMA that starts at the first n finite values, for series that begin with NaN (e.g. MACD). */
+export function emaFinite(values, n) {
+  const out = new Float64Array(values.length).fill(NaN);
+  const k = 2 / (n + 1);
+  let prev = NaN, sum = 0, count = 0;
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (!Number.isFinite(v)) continue;
+    if (count < n) {
+      sum += v; count++;
+      if (count === n) out[i] = prev = sum / n;
+      continue;
+    }
+    out[i] = prev = v * k + prev * (1 - k);
+  }
+  return out;
+}
+
+/** Wilder's average true range. */
+export function atr(highs, lows, closes, n = 14) {
+  const out = new Float64Array(closes.length).fill(NaN);
+  let prev = NaN, sum = 0;
+  for (let i = 1; i < closes.length; i++) {
+    const tr = Math.max(highs[i] - lows[i], Math.abs(highs[i] - closes[i - 1]), Math.abs(lows[i] - closes[i - 1]));
+    if (i <= n) {
+      sum += tr;
+      if (i === n) out[i] = prev = sum / n;
+      continue;
+    }
+    out[i] = prev = (prev * (n - 1) + tr) / n;
+  }
+  return out;
+}
+
+export const INDICATORS = Object.freeze({ sma, ema, emaFinite, rsi, atr, priorMax, priorMin, roc, rollingStd, realisedVol });
 
 // ---------- definition ----------
 
@@ -389,6 +426,167 @@ export const V7_STRATEGIES = Object.freeze([
       const scale = Math.min(1, ctx.params.target / basketVol);
       vols.forEach(([s], k) => { targets[s] = w[k] * scale; });
       return targets;
+    },
+  }),
+  defineV7Strategy({
+    id: 'macd_trend',
+    name: 'Trend: MACD momentum',
+    family: 'Trend',
+    description: 'Holds a coin while its MACD line (fast EMA minus slow EMA) is above its signal line, i.e. while momentum is turning up. Optionally only when MACD is also above zero.',
+    params: {
+      symbols: { label: 'Coins', type: 'symbols', default: ['BTCUSDT', 'ETHUSDT'] },
+      fast: { label: 'Fast EMA (bars)', type: 'int', default: 12, min: 2, max: 100, step: 2 },
+      slow: { label: 'Slow EMA (bars)', type: 'int', default: 26, min: 5, max: 200, step: 2 },
+      signal: { label: 'Signal EMA (bars)', type: 'int', default: 9, min: 2, max: 50, step: 1 },
+      aboveZero: { label: 'Only when MACD is above zero', type: 'bool', default: false },
+    },
+    prepare: (bars, p) => perSymbol(bars, p, (b) => {
+      const c = closesOf(b);
+      const f = ema(c, p.fast), sl = ema(c, p.slow);
+      const m = Float64Array.from(c, (_, i) => f[i] - sl[i]);
+      return { m, sig: emaFinite(m, p.signal) };
+    }),
+    decide: (ctx) => equalWeight(ctx, (s, i) => {
+      const x = ctx.prep[s];
+      return ctx.params.fast < ctx.params.slow && x.m[i] > x.sig[i] && (!ctx.params.aboveZero || x.m[i] > 0);
+    }),
+  }),
+  defineV7Strategy({
+    id: 'ema_cross',
+    name: 'Trend: EMA crossover with a buffer',
+    family: 'Trend',
+    description: 'Buys when the fast EMA rises a buffer above the slow EMA and sells only when it falls the same buffer below, so small wiggles around the crossing do not trade.',
+    params: {
+      symbols: { label: 'Coins', type: 'symbols', default: ['BTCUSDT', 'ETHUSDT'] },
+      fast: { label: 'Fast EMA (bars)', type: 'int', default: 9, min: 2, max: 100, step: 1 },
+      slow: { label: 'Slow EMA (bars)', type: 'int', default: 21, min: 5, max: 300, step: 2 },
+      buffer: { label: 'Buffer (%)', type: 'number', default: 0.5, min: 0, max: 10, step: 0.25 },
+    },
+    prepare: (bars, p) => perSymbol(bars, p, (b) => { const c = closesOf(b); return { f: ema(c, p.fast), s: ema(c, p.slow) }; }),
+    decide: (ctx) => equalWeight(ctx, (s, i) => {
+      const x = ctx.prep[s];
+      const band = ctx.params.buffer / 100;
+      if (!(ctx.params.fast < ctx.params.slow)) return false;
+      return ctx.held(s) ? x.f[i] >= x.s[i] * (1 - band) : x.f[i] > x.s[i] * (1 + band);
+    }),
+  }),
+  defineV7Strategy({
+    id: 'atr_breakout',
+    name: 'Breakout with a volatility stop',
+    family: 'Breakout',
+    description: 'Buys when the close breaks above the highest high of the last N bars. Sells when the close falls a multiple of the ATR (average true range) below the highest high of the last M bars, so the stop is wider in wild markets and tighter in calm ones.',
+    params: {
+      symbols: { label: 'Coins', type: 'symbols', default: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'] },
+      entryLen: { label: 'Breakout length (bars)', type: 'int', default: 30, min: 5, max: 300, step: 5 },
+      trailLen: { label: 'Stop: highest high of (bars)', type: 'int', default: 22, min: 3, max: 200, step: 1 },
+      atrLen: { label: 'ATR length (bars)', type: 'int', default: 14, min: 2, max: 100, step: 1 },
+      mult: { label: 'Stop distance (x ATR)', type: 'number', default: 3, min: 0.5, max: 10, step: 0.5 },
+      ...FILTER_PARAMS,
+    },
+    extraSymbols: (p) => (p.useFilter ? p.filterSymbol : []),
+    prepare: (bars, p) => ({
+      ...perSymbol(bars, p, (b) => {
+        const c = closesOf(b), h = highsOf(b), l = lowsOf(b);
+        const hh = priorMax(h, Math.max(1, p.trailLen - 1));
+        return { c, h, hi: priorMax(h, p.entryLen), hh, a: atr(h, l, c, p.atrLen) };
+      }),
+      filter: prepareFilter(bars, p),
+    }),
+    decide: (ctx) => {
+      const ok = filterOk(ctx);
+      return equalWeight(ctx, (s, i) => {
+        const x = ctx.prep[s];
+        if (ctx.held(s)) {
+          const top = Math.max(x.hh[i], x.h[i]); // highest high of the last trailLen bars, this one included
+          return !(x.c[i] < top - ctx.params.mult * x.a[i]);
+        }
+        return ok && x.c[i] > x.hi[i] && x.a[i] > 0;
+      });
+    },
+  }),
+  defineV7Strategy({
+    id: 'dca_dip',
+    name: 'Accumulate: regular buys, extra after dips',
+    family: 'Accumulation',
+    description: 'Every N bars buys a fixed slice of the account per coin, and buys an extra slice when a coin has fallen a set amount from its recent high. Never sells on its own (use take-profit or the drawdown floor in the risk settings for that); stops buying once fully invested.',
+    slowAllocator: true,
+    params: {
+      symbols: { label: 'Coins', type: 'symbols', default: ['BTCUSDT', 'ETHUSDT'] },
+      every: { label: 'Buy every (bars)', type: 'int', default: 7, min: 1, max: 365, step: 1 },
+      slice: { label: 'Regular buy (% of account per coin)', type: 'number', default: 5, min: 0.5, max: 50, step: 0.5 },
+      dipPct: { label: 'Dip: fallen from the recent high by (%)', type: 'number', default: 10, min: 1, max: 80, step: 1 },
+      dipLen: { label: 'Recent high over (bars)', type: 'int', default: 30, min: 3, max: 365, step: 1 },
+      dipSlice: { label: 'Extra buy on a dip (% of account per coin)', type: 'number', default: 5, min: 0, max: 50, step: 0.5 },
+    },
+    prepare: (bars, p) => perSymbol(bars, p, (b) => ({ c: closesOf(b), hi: priorMax(highsOf(b), p.dipLen) })),
+    decide: (ctx) => {
+      const p = ctx.params;
+      const n = p.symbols.length;
+      const regular = every(ctx, p.every);
+      const targets = {};
+      let any = false;
+      for (const s of p.symbols) {
+        const i = ctx.idx(s);
+        const x = ctx.prep[s];
+        const w = ctx.weight(s);
+        if (i < 0 || !x) { targets[s] = w; continue; }
+        // A dip buy happens on the bar a coin first closes below the dip line, not on every bar under it.
+        const dip = p.dipSlice > 0 && x.c[i] <= x.hi[i] * (1 - p.dipPct / 100) && !(i > 0 && x.c[i - 1] <= x.hi[i - 1] * (1 - p.dipPct / 100));
+        const add = (regular ? p.slice : 0) + (dip ? p.dipSlice : 0);
+        if (add > 0) any = true;
+        // Only ever buys: a coin that has grown past its share is left alone, never trimmed.
+        targets[s] = add > 0 ? Math.max(w, Math.min(1 / n, w + add / 100)) : w;
+      }
+      return any ? targets : null;
+    },
+  }),
+  defineV7Strategy({
+    id: 'grid_range',
+    name: 'Grid: buy lower, sell higher in steps',
+    family: 'Range',
+    description: 'Sets a band around each coin\'s moving average and splits it into steps. Each step the price falls inside the band buys one more slice; each step it rises sells one. Fully invested at the bottom of the band, in cash at the top. Suits sideways markets; in a strong fall it ends up fully invested.',
+    params: {
+      symbols: { label: 'Coins', type: 'symbols', default: ['BTCUSDT', 'ETHUSDT'] },
+      len: { label: 'Centre: average of (bars)', type: 'int', default: 50, min: 5, max: 400, step: 5 },
+      width: { label: 'Band: above and below the centre (%)', type: 'number', default: 8, min: 1, max: 50, step: 1 },
+      levels: { label: 'Steps', type: 'int', default: 5, min: 2, max: 20, step: 1 },
+    },
+    prepare: (bars, p) => perSymbol(bars, p, (b) => { const c = closesOf(b); return { c, ma: sma(c, p.len) }; }),
+    decide: (ctx) => {
+      const p = ctx.params;
+      const n = p.symbols.length;
+      const targets = {};
+      for (const s of p.symbols) {
+        const i = ctx.idx(s);
+        const x = ctx.prep[s];
+        if (i < 0 || !x || !(x.ma[i] > 0)) { targets[s] = 0; continue; }
+        const top = x.ma[i] * (1 + p.width / 100), bottom = x.ma[i] * (1 - p.width / 100);
+        const frac = Math.min(1, Math.max(0, (top - x.c[i]) / (top - bottom)));
+        targets[s] = (Math.floor(frac * p.levels + 1e-9) / p.levels) / n;
+      }
+      return targets;
+    },
+  }),
+  defineV7Strategy({
+    id: 'rsi_momentum',
+    name: 'Momentum: RSI strength',
+    family: 'Momentum',
+    description: 'The opposite of RSI mean reversion: buys a coin when its RSI rises above the upper level (strength) and sells when it falls below the lower level.',
+    params: {
+      symbols: { label: 'Coins', type: 'symbols', default: ['BTCUSDT', 'ETHUSDT'] },
+      len: { label: 'RSI length (bars)', type: 'int', default: 14, min: 2, max: 50, step: 2 },
+      upper: { label: 'Buy above', type: 'number', default: 60, min: 50, max: 95, step: 5 },
+      lower: { label: 'Sell below', type: 'number', default: 45, min: 5, max: 60, step: 5 },
+      ...FILTER_PARAMS,
+    },
+    extraSymbols: (p) => (p.useFilter ? p.filterSymbol : []),
+    prepare: (bars, p) => ({ ...perSymbol(bars, p, (b) => ({ r: rsi(closesOf(b), p.len) })), filter: prepareFilter(bars, p) }),
+    decide: (ctx) => {
+      const ok = filterOk(ctx);
+      return equalWeight(ctx, (s, i) => {
+        const r = ctx.prep[s].r[i];
+        return ctx.held(s) ? !(r < ctx.params.lower) : ok && r > ctx.params.upper;
+      });
     },
   }),
 ]);
