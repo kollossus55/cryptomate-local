@@ -202,7 +202,7 @@ export default function Deployments() {
                       <div className="text-slate-200">{d.strategyName} <span className="text-xs text-slate-500">{d.tf}</span></div>
                       <div className="text-xs text-slate-500">{d.params.symbols.map(coin).join(", ")}</div>
                     </td>
-                    <td className="pr-3 text-slate-300">{venueName[d.venue] || d.venue}</td>
+                    <td className="pr-3 text-slate-300">{venueName[d.venue] || d.venue}{d.mode === "testnet" && <Badge className="ml-1 bg-amber-900 text-amber-200">test exchange</Badge>}{d.pendingOrder && <Badge className="ml-1 bg-slate-700 text-slate-200">settling order</Badge>}</td>
                     <td className="pr-3"><Badge className={STATUS[d.status]}>{d.status}</Badge>{d.lastError && <AlertTriangle className="ml-1 inline h-4 w-4 text-amber-400" aria-label={d.lastError} />}</td>
                     <td className="pr-3 text-slate-300">{money(d.capital, 0)}</td>
                     <td className="pr-3 text-slate-200">{money(d.equity)}</td>

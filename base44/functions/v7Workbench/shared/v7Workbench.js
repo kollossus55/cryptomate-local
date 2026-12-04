@@ -16,14 +16,20 @@
  *   tick                  runs every running deployment once (the scheduler calls this each minute)
  *   risk                  kill switch, real-money lock state, every deployment's limits
  *   kill / release        the kill switch; updateRisk changes one deployment's limits
+ *   keys / saveKeys / deleteKeys   exchange API keys (stage 4: Binance test exchange only); never returns a secret
+ *   binanceCheck          runs the step-by-step order check on the Binance test exchange
  *
- * Read-only towards the exchanges (public candles, prices and books) and never places an order.
+ * Exchange actions use the Binance TEST exchange only in stage 4: free test money.
+ *
+ * Paper deployments read public candles, prices and books only.
  */
 import { DEFAULT_HISTORY_DAYS, TF_MS, V7_TIMEFRAMES, loadV7Bars } from './v7Bars.js';
 import { DEFAULT_COSTS, DEFAULT_RISK, RISK_BOUNDS, V6_TRIAL_COUNT, resolveSettings, runBacktest, scorecard, thinCurve } from './v7Backtest.js';
 import { describeStrategies, getV7Strategy, resolveParams, warmupBars } from './v7Strategies.js';
 import { appendTrial, deleteRun, listRuns, newRunId, readRun, readTrials, saveRun } from './v7Store.js';
 import { createMarketHub } from './v6Exchanges.js';
+import { createBinanceClient, runBinanceCheck } from './v7Binance.js';
+import { deleteKeys, keyStatus, loadKeys, saveKeys } from './v7Keys.js';
 import {
   MIN_ORDER_USD, VENUES, createDeployments, readKill, setKill, updateRisk, deleteDeployment, listDeploymentRecords, readDeployment, readFills, setStatus, summarise, tickAll,
 } from './v7Deploy.js';
@@ -144,11 +150,11 @@ export async function handleWorkbench(body = {}, opts = {}) {
       return { deployment: d, fills: readFills(d.id, 500) };
     }
     case 'pause':
-      return { deployment: summarise(await setStatus(body.id, 'paused', { hub, now: opts.now })) };
+      return { deployment: summarise(await setStatus(body.id, 'paused', { hub, clientFor: opts.clientFor, now: opts.now })) };
     case 'resume':
-      return { deployment: summarise(await setStatus(body.id, 'running', { hub, now: opts.now })) };
+      return { deployment: summarise(await setStatus(body.id, 'running', { hub, clientFor: opts.clientFor, now: opts.now })) };
     case 'stop':
-      return { deployment: summarise(await setStatus(body.id, 'stopped', { hub, now: opts.now })) };
+      return { deployment: summarise(await setStatus(body.id, 'stopped', { hub, clientFor: opts.clientFor, now: opts.now })) };
     case 'deleteDeployment':
       await deleteDeployment(body.id);
       return { deleted: body.id };
@@ -161,18 +167,34 @@ export async function handleWorkbench(body = {}, opts = {}) {
         deployments: listDeploymentRecords().map(summarise),
       };
     case 'kill':
-      return { kill: await setKill({ active: true, flatten: Boolean(body.flatten), reason: body.reason }, { hub, now: opts.now }) };
+      return { kill: await setKill({ active: true, flatten: Boolean(body.flatten), reason: body.reason }, { hub, clientFor: opts.clientFor, now: opts.now }) };
     case 'release':
-      return { kill: await setKill({ active: false }, { hub, now: opts.now }) };
+      return { kill: await setKill({ active: false }, { hub, clientFor: opts.clientFor, now: opts.now }) };
     case 'updateRisk':
       return { deployment: summarise(await updateRisk(body.id, body.risk || {}, { now: opts.now })) };
+    case 'keys':
+      return { keys: keyStatus() };
+    case 'saveKeys':
+      return { keys: saveKeys({ venue: body.venue, env: body.env, apiKey: body.apiKey, apiSecret: body.apiSecret }) };
+    case 'deleteKeys':
+      return { keys: deleteKeys({ venue: body.venue, env: body.env }) };
+    case 'binanceCheck': {
+      const client = opts.clientFor ? opts.clientFor('binance', 'testnet') : (() => {
+        const k = loadKeys('binance', 'testnet');
+        if (!k) throw new Error('Save a Binance test exchange key first');
+        return createBinanceClient({ ...k, env: 'testnet' });
+      })();
+      const result = await runBinanceCheck(client, { symbol: body.symbol || 'BTCUSDT', quoteUsd: Math.min(100, Math.max(10, Number(body.quoteUsd) || 20)) });
+      return { check: { ...result, env: 'testnet', at: opts.now ?? Date.now() } };
+    }
     case 'tick': {
-      const ticked = await tickAll({ hub, now: opts.now, fetchFn: opts.fetchFn, ids: body.ids });
+      const ticked = await tickAll({ hub, now: opts.now, fetchFn: opts.fetchFn, ids: body.ids, clientFor: opts.clientFor });
       const fills = ticked.reduce((a, t) => a + t.fills, 0);
       const errors = ticked.filter((t) => t.error);
       // The scheduler writes logLine to the server log; quiet unless something happened.
       const logLine = fills || errors.length ? `${ticked.length} running, ${fills} paper fills${errors.length ? `, errors: ${errors.map((e) => `${e.id}: ${e.error}`).join('; ')}` : ''}` : undefined;
-      return { ticked, logLine };
+      const recon = ticked.reconciliation;
+      return { ticked: [...ticked], reconciliation: recon, logLine: logLine || (recon && !recon.ok ? `test exchange reconciliation: ${recon.error || recon.short.map((x) => `${x.asset} short`).join(', ')}` : undefined) };
     }
     default:
       throw new Error(`Unknown action ${body.action}`);

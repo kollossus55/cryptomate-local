@@ -23,6 +23,7 @@ const NAV_GROUPS = [
     { name: "Workbench", path: "Workbench", icon: Wrench },
     { name: "Deployments", path: "Deployments", icon: Rocket },
     { name: "Risk & kill switch", path: "Safety", icon: Power },
+    { name: "Exchange keys", path: "ExchangeKeys", icon: KeyRound },
   ]},
   { label: "V6", items: [
     { name: "Mission Control", path: "MissionControl", icon: Gauge },

@@ -68,6 +68,7 @@ import Exchanges from './pages/Exchanges';
 import Workbench from './pages/Workbench'; // V7 strategy workbench
 import Deployments from './pages/Deployments'; // V7 paper deployments
 import Safety from './pages/Safety'; // V7 risk and kill switch
+import ExchangeKeys from './pages/ExchangeKeys'; // V7 Binance test exchange key and order check
 import __Layout from './Layout.jsx';
 
 
@@ -93,6 +94,7 @@ export const PAGES = {
     "Workbench": Workbench,
     "Deployments": Deployments,
     "Safety": Safety,
+    "ExchangeKeys": ExchangeKeys,
 }
 
 export const pagesConfig = {

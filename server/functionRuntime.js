@@ -180,7 +180,9 @@ function maskConnection(entity, row) {
 /**
  * Last line of defence: a future caller could sign an order without going
  * through any function above. Only the two read-only Balance calls that
- * credential testing uses may carry a signature while locked.
+ * credential testing uses may carry a signature while locked. Every signed
+ * Binance call to a real Binance host is refused; Binance's spot test exchange
+ * (testnet.binance.vision, test money only) is not an exchange host here.
  */
 const EXCHANGE_HOST = /(^|\.)(kraken|okx|binance|bybit|coinbase|kucoin|gate|gateio|bitget|mexc|bitfinex|htx|huobi)\.(com|io|us)$/i;
 
@@ -191,11 +193,14 @@ export function paperLockFetchRefusal(input, init = {}) {
   if (!EXCHANGE_HOST.test(url.hostname)) return null;
 
   const method = String(init.method ?? input?.method ?? 'GET').toUpperCase();
-  const signed = new Headers(init.headers ?? input?.headers ?? {}).has('OK-ACCESS-SIGN');
+  const hdrs = new Headers(init.headers ?? input?.headers ?? {});
+  // OKX signs in a header; Binance sends its key in a header and the signature in the query.
+  const binanceSigned = hdrs.has('X-MBX-APIKEY') || url.searchParams.has('signature');
+  const signed = hdrs.has('OK-ACCESS-SIGN') || binanceSigned;
   const krakenPrivate = /(^|\.)kraken\.com$/i.test(url.hostname) && url.pathname.startsWith('/0/private/');
 
   if (krakenPrivate && url.pathname === '/0/private/Balance') return null;
-  if (signed && method === 'GET' && url.pathname === '/api/v5/account/balance') return null;
+  if (signed && !binanceSigned && method === 'GET' && url.pathname === '/api/v5/account/balance') return null;
   if (!krakenPrivate && !signed && method === 'GET') return null;
   return `PAPER_ONLY lock is on: ${method} ${url.hostname}${url.pathname} refused.`;
 }

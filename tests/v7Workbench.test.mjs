@@ -13,6 +13,12 @@ import { runBacktest, resolveSettings, neighbours, DEFAULT_RISK } from '../share
 import { handleWorkbench } from '../shared/trading/v7Workbench.js';
 import { readTrials } from '../shared/trading/v7Store.js';
 import { newDeployment, walkBook, tickDeployment, latestClosedBar, readDeployment, readFills, VENUES } from '../shared/trading/v7Deploy.js';
+import { createBinanceClient, floorToStep, stepDecimals, signQuery, runBinanceCheck } from '../shared/trading/v7Binance.js';
+import { saveKeys, loadKeys, keyStatus, deleteKeys } from '../shared/trading/v7Keys.js';
+import { randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+
+process.env.EXCHANGE_ENCRYPTION_KEY ||= randomBytes(32).toString('hex');
 
 let passed = 0, failed = 0;
 const pending = [];
@@ -486,6 +492,177 @@ test('updateRisk: changes a running deployment, notes it, refuses a stopped one'
   assert.match(readDeployment(a.id).notes.at(-1).text, /Risk changed/);
   await handleWorkbench({ action: 'stop', id: a.id }, { hub });
   await assert.rejects(handleWorkbench({ action: 'updateRisk', id: a.id, risk: {} }, { hub }), /stopped/);
+}));
+
+
+// ---------- Binance test exchange (stage 4) ----------
+
+const TEST_KEY = 'testKeyABCDEFGHIJKLMNOP1234';
+const TEST_SECRET = 'testSecretQRSTUVWXYZabcdef5678';
+
+/** A fake Binance spot test exchange: checks signatures, fills market orders at the ask/bid, fee 0.1%. */
+function fakeTestExchange(prices, { usdt = 10000, fee = 0.001 } = {}) {
+  const balances = { USDT: usdt };
+  const orders = new Map();
+  const trades = [];
+  let nextId = 1;
+  const state = { balances, orders, trades, posts: 0, dropNext: false };
+  const STEP = 1e-5;
+  const reply = (status, body) => ({ ok: status < 400, status, text: async () => JSON.stringify(body) });
+  state.fn = async (url, init = {}) => {
+    const u = new URL(url);
+    assert.strictEqual(u.host, 'testnet.binance.vision');
+    const method = init.method || 'GET';
+    const q = Object.fromEntries(u.searchParams);
+    if (q.signature) {
+      const raw = u.search.slice(1).replace(/&signature=[0-9a-f]+$/, '');
+      if (init.headers['X-MBX-APIKEY'] !== TEST_KEY || signQuery(raw, TEST_SECRET) !== q.signature) return reply(401, { code: -1022, msg: 'Signature for this request is not valid.' });
+    }
+    const p = u.pathname;
+    const base = (q.symbol || '').replace('USDT', '');
+    if (p === '/api/v3/ping') return reply(200, {});
+    if (p === '/api/v3/time') return reply(200, { serverTime: Date.now() });
+    if (p === '/api/v3/exchangeInfo') return reply(200, { symbols: [{ symbol: q.symbol, status: 'TRADING', baseAsset: base, quoteAsset: 'USDT', quoteAssetPrecision: 8, filters: [
+      { filterType: 'PRICE_FILTER', tickSize: '0.01000000' }, { filterType: 'LOT_SIZE', stepSize: '0.00001000', minQty: '0.00001000', maxQty: '9000' },
+      { filterType: 'MARKET_LOT_SIZE', stepSize: '0.00001000', minQty: '0', maxQty: '100' }, { filterType: 'NOTIONAL', minNotional: '5.00000000' }] }] });
+    if (p === '/api/v3/ticker/bookTicker') return reply(200, { bidPrice: String(prices[q.symbol] * 0.9995), askPrice: String(prices[q.symbol] * 1.0005) });
+    if (p === '/api/v3/account') return reply(200, { canTrade: true, canWithdraw: false, balances: Object.entries(balances).map(([asset, free]) => ({ asset, free: String(free), locked: '0' })) });
+    if (p === '/api/v3/order' && method === 'POST') {
+      state.posts++;
+      const id = nextId++;
+      let o;
+      if (q.type === 'MARKET') {
+        const buy = q.side === 'BUY';
+        const px = prices[q.symbol] * (buy ? 1.0005 : 0.9995);
+        const qty = buy ? Math.floor(Number(q.quoteOrderQty) / px / STEP + 1e-9) * STEP : Number(q.quantity);
+        const quote = qty * px;
+        if (buy ? quote > balances.USDT + 1e-9 : qty > (balances[base] || 0) + 1e-12) return reply(400, { code: -2010, msg: 'Account has insufficient balance for requested action.' });
+        const commission = buy ? qty * fee : quote * fee;
+        if (buy) { balances.USDT -= quote; balances[base] = (balances[base] || 0) + qty - commission; }
+        else { balances[base] -= qty; balances.USDT += quote - commission; }
+        trades.push({ id: trades.length + 1, orderId: id, price: String(px), qty: String(qty), quoteQty: String(quote), commission: String(commission), commissionAsset: buy ? base : 'USDT', isBuyer: buy, time: Date.now() });
+        o = { orderId: id, clientOrderId: q.newClientOrderId, symbol: q.symbol, side: q.side, type: 'MARKET', status: 'FILLED', executedQty: String(qty), cummulativeQuoteQty: String(quote), transactTime: Date.now(),
+          fills: [{ price: String(px), qty: String(qty), commission: String(commission), commissionAsset: buy ? base : 'USDT' }] };
+      } else {
+        o = { orderId: id, clientOrderId: q.newClientOrderId, symbol: q.symbol, side: q.side, type: 'LIMIT', status: 'NEW', executedQty: '0', cummulativeQuoteQty: '0', price: q.price, fills: [] };
+      }
+      orders.set(o.clientOrderId, o);
+      if (state.dropNext) { state.dropNext = false; throw new Error('socket hang up'); }
+      return reply(200, o);
+    }
+    if (p === '/api/v3/order') {
+      const o = orders.get(q.origClientOrderId);
+      if (!o) return reply(400, { code: -2013, msg: 'Order does not exist.' });
+      if (method === 'DELETE') o.status = 'CANCELED';
+      const { fills, ...rest } = o;
+      return reply(200, rest);
+    }
+    if (p === '/api/v3/openOrders') return reply(200, [...orders.values()].filter((o) => o.status === 'NEW' && o.symbol === q.symbol));
+    if (p === '/api/v3/myTrades') return reply(200, trades.filter((t) => t.orderId === Number(q.orderId)));
+    return reply(404, { msg: `no route ${p}` });
+  };
+  state.client = () => createBinanceClient({ apiKey: TEST_KEY, apiSecret: TEST_SECRET, env: 'testnet', fetchFn: state.fn });
+  return state;
+}
+
+test('binance helpers: step rounding and the documented signature example', () => {
+  assert.strictEqual(stepDecimals('0.00001000'), 5);
+  assert.strictEqual(stepDecimals('1.00000000'), 0);
+  assert.strictEqual(floorToStep(0.1234569, '0.00001000'), '0.12345');
+  assert.strictEqual(floorToStep(3.7, '1.00000000'), '3');
+  assert.strictEqual(floorToStep(0.3, '0.10000000'), '0.3');
+  assert.strictEqual(
+    signQuery('symbol=LTCBTC&side=BUY&type=LIMIT&timeInForce=GTC&quantity=1&price=0.1&recvWindow=5000&timestamp=1499827319559', 'NhqPtmdSJYdKjVHjA7PZj4Mge3R5YNiP1e3UZjInClVN65XAbvqqM6A7H5fATj0j'),
+    'c8db56825ae71d6d79447849e617115f4a920fa2acdcab2b053c4b2838bd6b71');
+});
+
+test('binance client: test exchange only; an order below the minimum is never sent', async () => {
+  assert.throws(() => createBinanceClient({ apiKey: TEST_KEY, apiSecret: TEST_SECRET, env: 'live' }), /stage 5/);
+  const ex = fakeTestExchange({ BTCUSDT: 60000 });
+  await assert.rejects(ex.client().marketOrder({ symbol: 'BTCUSDT', side: 'buy', quoteOrderQty: 3 }), (e) => e.code === 'TOO_SMALL');
+  assert.strictEqual(ex.posts, 0);
+  const bad = createBinanceClient({ apiKey: TEST_KEY, apiSecret: 'wrongSecretwrongSecret', env: 'testnet', fetchFn: ex.fn });
+  await assert.rejects(bad.balances(), /Signature/);
+});
+
+test('keys: encrypted at rest, never returned, test exchange only', () => inTemp(async (dir) => {
+  assert.throws(() => saveKeys({ venue: 'binance', env: 'live', apiKey: TEST_KEY, apiSecret: TEST_SECRET }), /stage 5/);
+  assert.throws(() => saveKeys({ venue: 'binance', env: 'testnet', apiKey: 'short', apiSecret: TEST_SECRET }), /does not look like/);
+  const status = saveKeys({ venue: 'binance', env: 'testnet', apiKey: TEST_KEY, apiSecret: TEST_SECRET });
+  assert.deepStrictEqual(Object.keys(status.binance.testnet).sort(), ['hint', 'saved', 'savedAt']);
+  assert.strictEqual(status.binance.testnet.hint, '…1234');
+  const raw = readFileSync(path.join(dir, 'keys.json'), 'utf8');
+  assert.ok(!raw.includes(TEST_KEY) && !raw.includes(TEST_SECRET), 'stored in the clear');
+  assert.deepStrictEqual(loadKeys('binance', 'testnet'), { apiKey: TEST_KEY, apiSecret: TEST_SECRET });
+  const viaAction = await handleWorkbench({ action: 'keys' });
+  assert.ok(!JSON.stringify(viaAction).includes(TEST_SECRET) && !JSON.stringify(viaAction).includes(TEST_KEY));
+  deleteKeys({ venue: 'binance', env: 'testnet' });
+  assert.strictEqual(keyStatus().binance.testnet.saved, false);
+}));
+
+test('binance check: every step of the order path passes on the test exchange', async () => {
+  const ex = fakeTestExchange({ BTCUSDT: 60000 });
+  const r = await runBinanceCheck(ex.client(), { quoteUsd: 20 });
+  assert.ok(r.ok, JSON.stringify(r.steps.filter((x) => !x.ok)));
+  assert.strictEqual(r.steps.length, 8);
+  assert.ok([...ex.orders.values()].some((o) => o.status === 'CANCELED'));
+  assert.ok(ex.balances.BTC < 1e-5, 'sold back');
+  assert.ok(ex.balances.USDT > 9999 && ex.balances.USDT < 10000);
+});
+
+test('test exchange deployment: real orders, matches the account, stops by selling, Binance only, needs a key', () => inTemp(async () => {
+  const ms = TF_MS['1d'];
+  const t0 = Date.UTC(2024, 0, 1);
+  const closes = wave(400, 60000, 0.2, 60, 0.001);
+  const candles = fakeBinance(closes, { t0, ms });
+  const now = t0 + 400 * ms + 60_000;
+  const ex = fakeTestExchange({ BTCUSDT: 61000 });
+  const opts = { now, fetchFn: candles.fn, hub: fakeHub({}), clientFor: ex.client };
+  const input = { action: 'deploy', mode: 'testnet', strategyId: 'buy_hold', tf: '1d', params: { symbols: 'BTC' }, venues: ['binance'], capital: 300 };
+  await assert.rejects(handleWorkbench(input, opts), /test exchange key/);
+  saveKeys({ venue: 'binance', env: 'testnet', apiKey: TEST_KEY, apiSecret: TEST_SECRET });
+  await assert.rejects(handleWorkbench({ ...input, venues: ['okx'] }, opts), /Binance only/);
+  const { deployments: [a] } = await handleWorkbench(input, opts);
+  assert.strictEqual(a.mode, 'testnet');
+  const t = await handleWorkbench({ action: 'tick' }, opts);
+  const d = readDeployment(a.id);
+  assert.ok(Math.abs(d.positions.BTCUSDT.qty - ex.balances.BTC) < 1e-12, 'holding = account');
+  assert.ok(Math.abs(d.cash - (300 - (10000 - ex.balances.USDT))) < 1e-6, 'cash = capital - spent');
+  assert.strictEqual(readFills(a.id)[0].mode, 'testnet');
+  assert.ok(readFills(a.id)[0].orderId);
+  assert.strictEqual(t.reconciliation.ok, true);
+  await handleWorkbench({ action: 'stop', id: a.id }, opts);
+  assert.ok(ex.balances.BTC < 1e-5, 'sold on the exchange');
+  assert.strictEqual(readDeployment(a.id).status, 'stopped');
+}));
+
+test('test exchange: a lost answer is settled from Binance next tick; a short account pauses', () => inTemp(async () => {
+  const ms = TF_MS['1d'];
+  const t0 = Date.UTC(2024, 0, 1);
+  const closes = wave(400, 60000, 0.2, 60, 0.001);
+  const candles = fakeBinance(closes, { t0, ms });
+  const now = t0 + 400 * ms + 60_000;
+  const ex = fakeTestExchange({ BTCUSDT: 61000 });
+  const opts = { now, fetchFn: candles.fn, hub: fakeHub({}), clientFor: ex.client };
+  saveKeys({ venue: 'binance', env: 'testnet', apiKey: TEST_KEY, apiSecret: TEST_SECRET });
+  const { deployments: [a] } = await handleWorkbench({ action: 'deploy', mode: 'testnet', strategyId: 'buy_hold', tf: '1d', params: { symbols: 'BTC' }, venues: ['binance'], capital: 300 }, opts);
+  ex.dropNext = true;
+  await handleWorkbench({ action: 'tick' }, opts);
+  let d = readDeployment(a.id);
+  assert.ok(d.pendingOrder, 'kept as pending');
+  assert.ok(!d.positions.BTCUSDT);
+  assert.ok(ex.balances.BTC > 0, 'but Binance filled it');
+  await handleWorkbench({ action: 'tick' }, { ...opts, now: now + 60_000 });
+  d = readDeployment(a.id);
+  assert.strictEqual(d.pendingOrder, null);
+  assert.ok(Math.abs(d.positions.BTCUSDT.qty - ex.balances.BTC) < 1e-12, 'settled');
+  assert.ok(d.notes.some((n) => /settled a buy/.test(n.text)));
+  assert.strictEqual(ex.posts, 1, 'not bought twice');
+  ex.balances.BTC = 0;
+  const t = await handleWorkbench({ action: 'tick' }, { ...opts, now: now + 120_000 });
+  assert.strictEqual(t.reconciliation.ok, false);
+  assert.strictEqual(readDeployment(a.id).status, 'paused');
+  assert.match(t.logLine, /BTC short/);
 }));
 
 for (const p of pending) await p();

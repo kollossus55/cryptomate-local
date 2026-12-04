@@ -276,6 +276,11 @@ await test('read-only and public requests still pass', async () => {
   await globalThis.fetch('https://api.anthropic.com/v1/messages', { method: 'POST' });
   assert.strictEqual(seen.length, 5);
   assert.strictEqual(paperLockFetchRefusal('not a url'), null);
+  // Binance: signed calls to the real exchange are refused, the test exchange is not an exchange host.
+  assert.match(paperLockFetchRefusal('https://api.binance.com/api/v3/account?timestamp=1&signature=ab', { headers: { 'X-MBX-APIKEY': 'k' } }), /refused/);
+  assert.match(paperLockFetchRefusal('https://api.binance.com/api/v3/order?symbol=BTCUSDT&signature=ab', { method: 'POST', headers: { 'X-MBX-APIKEY': 'k' } }), /refused/);
+  assert.strictEqual(paperLockFetchRefusal('https://api.binance.com/api/v3/klines?symbol=BTCUSDT'), null);
+  assert.strictEqual(paperLockFetchRefusal('https://testnet.binance.vision/api/v3/order?signature=ab', { method: 'POST', headers: { 'X-MBX-APIKEY': 'k' } }), null);
 });
 
 console.log('\nEntity writes through functions');
@@ -313,7 +318,8 @@ await test('a function cannot write arming fields by any store method', async ()
 console.log('\nSource checks');
 
 await test('no signed order endpoint exists outside liveOrderExecution', () => {
-  const allowed = new Set(['base44/functions/liveOrderExecution/entry.ts', 'server/functionRuntime.js']);
+  // V7 stage 4: the Binance client, pinned to the test exchange by the next test.
+  const allowed = new Set(['base44/functions/liveOrderExecution/entry.ts', 'server/functionRuntime.js', 'shared/trading/v7Binance.js', 'base44/functions/v7Workbench/shared/v7Binance.js']);
   const hits = [];
   const walk = (dir) => {
     for (const name of readdirSync(path.join(ROOT, dir))) {
@@ -325,6 +331,16 @@ await test('no signed order endpoint exists outside liveOrderExecution', () => {
   };
   for (const dir of ['base44', 'server', 'shared', 'src', 'scripts']) walk(dir);
   assert.deepStrictEqual(hits, []);
+});
+
+await test('V7 Binance client reaches the test exchange only (until stage 5)', () => {
+  for (const rel of ['shared/trading/v7Binance.js', 'base44/functions/v7Workbench/shared/v7Binance.js']) {
+    if (!existsSync(path.join(ROOT, rel))) continue;
+    const src = readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.doesNotMatch(src, /api\d?\.binance\.com|binance\.us/, `${rel} names a real Binance host`);
+    assert.match(src, /BINANCE_BASES = Object\.freeze\(\{ testnet: 'https:\/\/testnet\.binance\.vision' \}\)/);
+    assert.match(src, /if \(env !== 'testnet'\) throw/);
+  }
 });
 
 await test('Trading page: paper label shown, no live path while locked', () => {

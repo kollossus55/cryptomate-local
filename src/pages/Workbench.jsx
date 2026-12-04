@@ -77,33 +77,45 @@ function Stat({ label, value, cls = "text-slate-100" }) {
 function DeployPanel({ run }) {
   const qc = useQueryClient();
   const venues = useQuery({ queryKey: ["v7", "venues"], queryFn: () => call({ action: "venues" }) });
+  const keys = useQuery({ queryKey: ["v7", "keys"], queryFn: () => call({ action: "keys" }) });
+  const hasTestKey = Boolean(keys.data?.keys?.binance?.testnet?.saved);
+  const [mode, setMode] = useState("paper");
   const [chosen, setChosen] = useState(["binance"]);
   const [capital, setCapital] = useState(500);
+  const testnet = mode === "testnet";
+  const targets = testnet ? ["binance"] : chosen;
   const deploy = useMutation({
-    mutationFn: () => call({ action: "deploy", runId: run.id, venues: chosen, capital: Number(capital) }),
+    mutationFn: () => call({ action: "deploy", runId: run.id, mode, venues: targets, capital: Number(capital) }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["v7", "deployments"] }),
   });
   const toggle = (id) => setChosen((c) => (c.includes(id) ? c.filter((x) => x !== id) : [...c, id]));
   return (
     <div className="space-y-3 rounded-md border border-sky-900 bg-sky-950/20 p-3">
-      <div className="flex items-center gap-2 text-sm font-medium text-slate-100"><Rocket className="h-4 w-4 text-sky-400" /> Deploy to paper trading</div>
-      <p className="text-xs text-slate-400">Runs these exact settings live, one paper account per exchange, filling against each exchange's real order book with its fee. Paper only: no real orders.</p>
-      <div className="flex flex-wrap gap-3">
+      <div className="flex items-center gap-2 text-sm font-medium text-slate-100"><Rocket className="h-4 w-4 text-sky-400" /> Deploy these settings</div>
+      <div className="flex flex-wrap gap-4 text-sm text-slate-200">
+        <label className="flex items-center gap-1"><input type="radio" name="deploy-mode" checked={!testnet} onChange={() => setMode("paper")} /> Paper</label>
+        <label className={`flex items-center gap-1 ${hasTestKey ? "" : "opacity-50"}`}><input type="radio" name="deploy-mode" disabled={!hasTestKey} checked={testnet} onChange={() => setMode("testnet")} /> Binance test exchange</label>
+        {!hasTestKey && <Link className="text-xs text-sky-400 underline" to={createPageUrl("ExchangeKeys")}>add a test exchange key</Link>}
+      </div>
+      <p className="text-xs text-slate-400">{testnet
+        ? "Real orders on Binance's test exchange, with free test money. Nothing touches your real Binance account."
+        : "One paper account per exchange, filling against each exchange's real order book with its fee. No orders are sent."}</p>
+      {!testnet && <div className="flex flex-wrap gap-3">
         {(venues.data?.venues || []).map((v) => (
           <label key={v.id} className="flex items-center gap-1 text-sm text-slate-200">
             <input type="checkbox" checked={chosen.includes(v.id)} onChange={() => toggle(v.id)} />
             {v.name} <span className="text-xs text-slate-500">{(v.takerFeePct * 100).toFixed(2)}%</span>
           </label>
         ))}
-      </div>
+      </div>}
       <div className="flex flex-wrap items-end gap-3">
-        <Field label="Paper money per exchange ($)"><Input type="number" className="w-40 bg-slate-950 border-slate-700" value={capital} onChange={(e) => setCapital(e.target.value)} /></Field>
-        <Button onClick={() => deploy.mutate()} disabled={deploy.isPending || !chosen.length}>{deploy.isPending ? "Starting…" : `Deploy to ${chosen.length} exchange${chosen.length === 1 ? "" : "s"}`}</Button>
+        <Field label={testnet ? "Test money for this deployment ($)" : "Paper money per exchange ($)"}><Input type="number" className="w-40 bg-slate-950 border-slate-700" value={capital} onChange={(e) => setCapital(e.target.value)} /></Field>
+        <Button onClick={() => deploy.mutate()} disabled={deploy.isPending || !targets.length}>{deploy.isPending ? "Starting…" : testnet ? "Deploy to the Binance test exchange" : `Deploy to ${chosen.length} exchange${chosen.length === 1 ? "" : "s"}`}</Button>
       </div>
       {deploy.error && <div className="text-sm text-red-300">{errText(deploy.error)}</div>}
       {deploy.data && (
         <div className="text-sm text-emerald-300">
-          Started {deploy.data.deployments.length} paper deployment{deploy.data.deployments.length === 1 ? "" : "s"}. <Link className="text-sky-400 underline" to={createPageUrl("Deployments")}>Open Deployments</Link>
+          Started {deploy.data.deployments.length} {deploy.data.deployments[0]?.mode === "testnet" ? "test exchange" : "paper"} deployment{deploy.data.deployments.length === 1 ? "" : "s"}. <Link className="text-sky-400 underline" to={createPageUrl("Deployments")}>Open Deployments</Link>
         </div>
       )}
     </div>

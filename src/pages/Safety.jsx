@@ -1,4 +1,4 @@
-// V7 risk page (docs/rebuild/v7-plan.md, stage 3): the kill switch, the real-money lock
+// V7 risk page (docs/rebuild/v7-plan.md, stages 3-4): the kill switch, the real-money lock
 // state, and every deployment's limits in one place, editable. All limits are the user's
 // own choices; 0 turns one off.
 import React, { useEffect, useState } from "react";
@@ -104,9 +104,9 @@ export default function Safety() {
           <CardHeader className="pb-2"><CardTitle className="flex items-center gap-2 text-base text-slate-100"><Lock className="h-5 w-5" /> Real money</CardTitle></CardHeader>
           <CardContent className="space-y-2 text-sm text-slate-300">
             {q.data && (q.data.realMoneyLocked
-              ? <p><Badge className="bg-emerald-900 text-emerald-200">Locked</Badge> No order can reach an exchange. Every deployment is paper.</p>
-              : <p><Badge className="bg-red-700 text-white">Released</Badge> The real-money lock is released on this machine. V7 deployments are still paper until stage 5.</p>)}
-            <p className="text-xs text-slate-400">Live trading comes in stages 4 and 5: Binance first, tested on Binance's test exchange, switched on per deployment by you, with these limits applied to real orders.</p>
+              ? <p><Badge className="bg-emerald-900 text-emerald-200">Locked</Badge> No order can reach a real-money account. Deployments are paper, or use Binance's test exchange with test money.</p>
+              : <p><Badge className="bg-red-700 text-white">Released</Badge> The real-money lock is released on this machine. V7 deployments are still paper or test exchange until stage 5.</p>)}
+            <p className="text-xs text-slate-400">Binance's test exchange is available now (Exchange keys page). Real-money trading comes in stage 5: Binance first, switched on per deployment by you, with these limits applied to real orders. The kill switch also covers test exchange deployments.</p>
           </CardContent>
         </Card>
       </div>

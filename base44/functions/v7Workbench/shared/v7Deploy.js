@@ -18,8 +18,14 @@
  * reads every exchange's prices and books, but not 15m candles on all of them, and
  * one candle source keeps a strategy's signals the same across exchanges.
  *
- * Paper only. Nothing here can place a real order: there is no signed request in this
- * file, and mode 'live' is refused until phase 5.
+ * Modes:
+ *   paper    fills simulated against the venue's live order book (any of the 8 venues)
+ *   testnet  Binance only, from stage 4: real orders on Binance's spot TEST exchange (free
+ *            test money) through v7Binance.js. Each deployment keeps its own share of the
+ *            test account; every tick checks the deployments against the account's balances
+ *            and pauses any that do not add up. An order is saved as pending before it is
+ *            sent, so a crash mid-order is settled from Binance on the next tick.
+ *   live     refused until stage 5. Nothing here can reach a real-money account.
  *
  * The kill switch (data/v7/kill.json) pauses every running deployment at once, and can
  * also sell everything. While it is on, nothing ticks, starts or resumes.
@@ -33,6 +39,11 @@ import path from 'node:path';
 import { PERIODS_PER_YEAR, TF_MS, refreshBars, v7DataRoot } from './v7Bars.js';
 import { getV7Strategy, resolveParams, warmupBars } from './v7Strategies.js';
 import { ordersFor, resolveSettings, targetWeights } from './v7Backtest.js';
+import { createBinanceClient, orderEffect } from './v7Binance.js';
+import { keyStatus, loadKeys } from './v7Keys.js';
+import { createHash } from 'node:crypto';
+
+export const MODES = Object.freeze(['paper', 'testnet']);
 
 /** Standard (lowest-tier) spot taker fees, as fractions. The user can override per deployment. */
 export const VENUES = Object.freeze({
@@ -119,7 +130,10 @@ const note = (d, now, text) => {
  * @param {{ strategyId, params?, tf?, venue, capital, risk?, feePct?, name?, mode?, fromRun?, now? }} a
  */
 export function newDeployment({ strategyId, params = {}, tf, venue, capital, risk = {}, feePct, name, mode = 'paper', fromRun = null, now = Date.now() }) {
-  if (mode !== 'paper') throw new Error('Live trading is not available yet: it arrives in stage 5 of the rebuild. Deployments are paper only for now.');
+  if (mode === 'live') throw new Error('Live trading is not available yet: it arrives in stage 5 of the rebuild. Use paper, or the Binance test exchange.');
+  if (!MODES.includes(mode)) throw new Error(`Unknown mode ${mode}`);
+  if (mode === 'testnet' && venue !== 'binance') throw new Error('The test exchange mode is for Binance only');
+  if (mode === 'testnet' && !keyStatus().binance?.testnet?.saved) throw new Error('Save a Binance test exchange key on the Exchange keys page first');
   const strategy = getV7Strategy(strategyId);
   const timeframe = tf || strategy.defaultTimeframe;
   if (!strategy.timeframes.includes(timeframe)) throw new Error(`${strategy.name} does not run on ${timeframe}`);
@@ -131,9 +145,9 @@ export function newDeployment({ strategyId, params = {}, tf, venue, capital, ris
   const resolved = resolveParams(strategy, params);
   const id = `dep-${strategy.id}-${venue}-${now}-${Math.random().toString(36).slice(2, 6)}`.toLowerCase();
   return {
-    id, name: String(name || `${strategy.name} · ${VENUES[venue].name} · ${timeframe}`).slice(0, 120),
+    id, name: String(name || `${strategy.name} · ${VENUES[venue].name}${mode === 'testnet' ? ' test exchange' : ''} · ${timeframe}`).slice(0, 120),
     strategyId: strategy.id, strategyName: strategy.name, params: resolved, tf: timeframe,
-    venue, mode: 'paper', capital: cap, feePct: fee, risk: resolveSettings({ risk }).risk,
+    venue, mode, capital: cap, feePct: fee, risk: resolveSettings({ risk }).risk,
     status: 'running', createdAt: now, fromRun,
     cash: cap, positions: {}, blocked: [],
     startBar: null, lastDecisionBar: null, decisions: 0, missedBars: 0,
@@ -158,7 +172,7 @@ export function walkBook(levels, { qty = Infinity, notional = Infinity }) {
   return { qty: q, notional: spent, avgPrice: q > 0 ? spent / q : null, complete: q >= qty - 1e-12 || spent >= notional - 1e-9 };
 }
 
-async function fillAtBook(d, hub, now, { symbol, side, qty, notional, reason }) {
+async function paperFill(d, hub, now, { symbol, side, qty, notional, reason }) {
   const book = await hub.book(symbol, 50, { venue: d.venue });
   const mid = (book.bids[0][0] + book.asks[0][0]) / 2;
   const pos = d.positions[symbol];
@@ -211,6 +225,136 @@ async function fillAtBook(d, hub, now, { symbol, side, qty, notional, reason }) 
   return fill;
 }
 
+// ---------- exchange fills (test exchange) ----------
+
+/** Short, unique, Binance-safe order id: v7 + deployment hash + sequence. */
+function nextOrderId(d) {
+  d.orderSeq = (d.orderSeq || 0) + 1;
+  return `v7${createHash('sha256').update(d.id).digest('hex').slice(0, 10)}${d.orderSeq.toString(36)}`;
+}
+
+function applyOrder(d, o, rule, now, reason) {
+  if (!(o.executedQty > 0)) return null;
+  const symbol = o.symbol;
+  const eff = orderEffect(o, rule);
+  let pnl = 0;
+  if (o.side === 'BUY') {
+    d.cash += eff.quoteDelta;
+    if (d.cash < 0 && d.cash > -1e-6) d.cash = 0;
+    const p = d.positions[symbol] || { symbol, qty: 0, cost: 0, spent: 0, pnl: 0, entryT: now };
+    p.qty += eff.baseDelta; p.cost += -eff.quoteDelta; p.spent += -eff.quoteDelta;
+    d.positions[symbol] = p;
+  } else {
+    const pos = d.positions[symbol];
+    const sold = Math.min(-eff.baseDelta, pos.qty);
+    const basis = pos.cost * (sold / pos.qty);
+    pnl = eff.quoteDelta - basis;
+    d.cash += eff.quoteDelta;
+    pos.qty -= sold; pos.cost -= basis; pos.pnl += pnl;
+    d.realised += pnl;
+  }
+  d.feesPaid += eff.feeUsd;
+  d.lastPrices[symbol] = o.avgPrice;
+  if (Object.keys(eff.feeOther).length) note(d, now, `${symbol}: fee paid in ${Object.keys(eff.feeOther).join(', ')}, not counted in dollars`);
+  const fill = {
+    t: now, symbol, side: o.side.toLowerCase(), qty: o.executedQty, price: o.avgPrice, notional: o.quoteQty, fee: eff.feeUsd, pnl, reason,
+    slippagePct: null, complete: o.status === 'FILLED', venue: d.venue, mode: d.mode, orderId: o.orderId, clientOrderId: o.clientOrderId,
+  };
+  appendFill(d, fill);
+  return fill;
+}
+
+/** Closes a position whose remainder is below what the exchange will accept as an order. */
+function closeDust(d, symbol, now, minNotional) {
+  const pos = d.positions[symbol];
+  if (!pos) return;
+  const value = pos.qty * (d.lastPrices[symbol] ?? 0);
+  if (value >= Math.max(minNotional, DUST_USD)) return;
+  d.closedTrades = [...d.closedTrades, { symbol, entryT: pos.entryT, exitT: now, pnl: pos.pnl, returnPct: pos.spent > 0 ? pos.pnl / pos.spent : 0, reason: 'closed' }].slice(-MAX_RECENT);
+  if (value > DUST_USD) note(d, now, `${symbol}: $${value.toFixed(2)} left on the exchange, below its minimum order, written off`);
+  delete d.positions[symbol];
+}
+
+async function exchangeFill(d, client, now, { symbol, side, qty, notional, reason }) {
+  if (d.pendingOrder) throw new Error(`waiting to settle an earlier ${d.pendingOrder.side} of ${d.pendingOrder.symbol} with Binance`);
+  const rule = await client.symbolRules(symbol);
+  const minOrder = Math.max(MIN_ORDER_USD, rule.minNotional || 0);
+  const pos = d.positions[symbol];
+  const args = { symbol, side };
+  if (side === 'buy') {
+    const spend = Math.min(notional, d.cash / (1 + d.feePct), d.risk.maxOrderUsd > 0 ? d.risk.maxOrderUsd : Infinity);
+    if (!(spend >= minOrder)) { note(d, now, `${symbol}: buy of $${spend.toFixed(2)} skipped, below the $${minOrder} minimum order`); return null; }
+    args.quoteOrderQty = spend;
+  } else {
+    if (!pos) return null;
+    const price = d.lastPrices[symbol] ?? 0;
+    const q = Math.min(qty, pos.qty);
+    if (q * price < minOrder) {
+      if (q >= pos.qty - 1e-12) closeDust(d, symbol, now, minOrder);
+      else note(d, now, `${symbol}: sell of $${(q * price).toFixed(2)} skipped, below the $${minOrder} minimum order`);
+      return null;
+    }
+    args.quantity = q;
+    args.price = price;
+  }
+  args.clientOrderId = nextOrderId(d);
+  // Saved before sending: if anything fails after this, the next tick asks Binance what happened.
+  d.pendingOrder = { clientOrderId: args.clientOrderId, symbol, side, reason, at: now };
+  writeDeployment(d);
+  let o;
+  try {
+    o = await client.marketOrder(args);
+  } catch (e) {
+    if (e.status >= 400 && e.status < 500 || e.code === 'TOO_SMALL') {
+      d.pendingOrder = null; // refused by Binance (or locally): nothing was placed
+      note(d, now, `${symbol}: ${side} refused: ${e.message}`);
+      return null;
+    }
+    throw e; // no answer: stays pending, settled on the next tick
+  }
+  d.pendingOrder = null;
+  const fill = applyOrder(d, o, rule, now, reason);
+  if (side === 'sell') closeDust(d, symbol, now, minOrder);
+  return fill;
+}
+
+/** Settles an order left pending by a failed run: applies it if Binance filled it. */
+async function settlePending(d, client, now) {
+  const p = d.pendingOrder;
+  if (!p) return;
+  const o = await client.getOrder({ symbol: p.symbol, clientOrderId: p.clientOrderId });
+  if (!o) {
+    note(d, now, `${p.symbol}: an order from ${new Date(p.at).toISOString().slice(11, 16)} never reached Binance; nothing to settle`);
+  } else if (o.status === 'NEW' || o.status === 'PARTIALLY_FILLED') {
+    return; // still working; check again next tick
+  } else {
+    const rule = await client.symbolRules(p.symbol);
+    // An order lookup carries no fees; the order's trades do.
+    if (o.executedQty > 0) {
+      o.fees = {};
+      for (const t of await client.myTrades({ symbol: p.symbol, orderId: o.orderId })) o.fees[t.commissionAsset] = (o.fees[t.commissionAsset] || 0) + t.commission;
+    }
+    applyOrder(d, o, rule, now, `${p.reason} (settled after a failed run)`);
+    if (p.side === 'sell') closeDust(d, p.symbol, now, Math.max(MIN_ORDER_USD, rule.minNotional || 0));
+    note(d, now, `${p.symbol}: settled a ${p.side} left pending by a failed run (${o.status})`);
+  }
+  d.pendingOrder = null;
+}
+
+function defaultClientFor(venue, env) {
+  const keys = loadKeys(venue, env);
+  if (!keys) throw new Error('No Binance test exchange key saved. Add one on the Exchange keys page.');
+  return createBinanceClient({ ...keys, env });
+}
+
+/** What a deployment trades through: the paper book, or a lazily made exchange client. */
+function makeCtx({ hub, clientFor } = {}) {
+  let client = null;
+  return { hub, client: () => (client ||= (clientFor || defaultClientFor)('binance', 'testnet')) };
+}
+
+const fill = (d, ctx, now, args) => (d.mode === 'testnet' ? exchangeFill(d, ctx.client(), now, args) : paperFill(d, ctx.hub, now, args));
+
 // ---------- tick ----------
 
 const equityOf = (d) => d.cash + Object.values(d.positions).reduce((a, p) => a + p.qty * (d.lastPrices[p.symbol] ?? 0), 0);
@@ -221,18 +365,18 @@ export function latestClosedBar(tf, now) {
   return Math.floor((now - CLOSE_GRACE_MS) / ms) * ms - ms;
 }
 
-async function sellAll(d, hub, now, reason) {
+async function sellAll(d, ctx, now, reason) {
   d.lastSellAllFills = 0;
   for (const s of Object.keys(d.positions)) {
     try {
-      if (await fillAtBook(d, hub, now, { symbol: s, side: 'sell', qty: d.positions[s].qty, reason })) d.lastSellAllFills++;
+      if (await fill(d, ctx, now, { symbol: s, side: 'sell', qty: d.positions[s].qty, reason })) d.lastSellAllFills++;
     } catch (e) {
       note(d, now, `${s}: could not sell (${e.message}); will retry on the next tick`);
     }
   }
 }
 
-async function decide(d, strategy, hub, now, fetchFn, noBuys = false) {
+async function decide(d, strategy, ctx, now, fetchFn, noBuys = false) {
   const ms = TF_MS[d.tf];
   const bar = latestClosedBar(d.tf, now);
   if (d.lastDecisionBar != null && bar <= d.lastDecisionBar) return [];
@@ -280,8 +424,8 @@ async function decide(d, strategy, hub, now, fetchFn, noBuys = false) {
     try {
       if (o.diff > 0 && noBuys) continue; // daily loss stop: sells only until tomorrow
       const f = o.diff < 0
-        ? await fillAtBook(d, hub, now, { symbol: o.symbol, side: 'sell', qty: o.w === 0 ? d.positions[o.symbol].qty : -o.diff / (d.lastPrices[o.symbol] || bars.get(o.symbol).at(-1).c), reason: 'signal' })
-        : await fillAtBook(d, hub, now, { symbol: o.symbol, side: 'buy', notional: o.diff, reason: 'signal' });
+        ? await fill(d, ctx, now, { symbol: o.symbol, side: 'sell', qty: o.w === 0 ? d.positions[o.symbol].qty : -o.diff / (d.lastPrices[o.symbol] || bars.get(o.symbol).at(-1).c), reason: 'signal' })
+        : await fill(d, ctx, now, { symbol: o.symbol, side: 'buy', notional: o.diff, reason: 'signal' });
       if (f) fills.push(f);
     } catch (e) {
       note(d, now, `${o.symbol}: order not filled (${e.message})`);
@@ -294,17 +438,18 @@ async function decide(d, strategy, hub, now, fetchFn, noBuys = false) {
  * One tick of one deployment. Mutates and returns d; never throws (errors land in
  * d.lastError and the notes).
  */
-export async function tickDeployment(d, { hub, now = Date.now(), fetchFn } = {}) {
+export async function tickDeployment(d, { hub, now = Date.now(), fetchFn, clientFor, ctx = makeCtx({ hub, clientFor }) } = {}) {
   if (d.status !== 'running') return d;
   const strategy = getV7Strategy(d.strategyId);
   d.risk = resolveSettings({ risk: d.risk }).risk; // fills in settings added after it was created
   let fills = 0;
   try {
-    // 1. mark held coins
+    if (d.mode === 'testnet') await settlePending(d, ctx.client(), now);
+    // 1. mark held coins (a test exchange deployment at the test exchange's own prices)
     for (const s of Object.keys(d.positions)) {
       try {
-        const t = await hub.ticker(s, { venue: d.venue });
-        if (t.price > 0) d.lastPrices[s] = t.price;
+        const price = d.mode === 'testnet' ? (await ctx.client().bookTicker(s)).mid : (await ctx.hub.ticker(s, { venue: d.venue })).price;
+        if (price > 0) d.lastPrices[s] = price;
       } catch (e) {
         note(d, now, `${s}: no price from ${d.venue} (${e.message}); using the last one`);
       }
@@ -318,7 +463,7 @@ export async function tickDeployment(d, { hub, now = Date.now(), fetchFn } = {})
       const hitTarget = !hitStop && d.risk.takeProfitPct > 0 && price >= entry * (1 + d.risk.takeProfitPct);
       if (hitStop || hitTarget) {
         try {
-          if (await fillAtBook(d, hub, now, { symbol: p.symbol, side: 'sell', qty: p.qty, reason: hitStop ? 'stop-loss' : 'take-profit' })) fills++;
+          if (await fill(d, ctx, now, { symbol: p.symbol, side: 'sell', qty: p.qty, reason: hitStop ? 'stop-loss' : 'take-profit' })) fills++;
           if (!d.blocked.includes(p.symbol)) d.blocked.push(p.symbol);
         } catch (e) {
           note(d, now, `${p.symbol}: stop could not fill (${e.message}); will retry`);
@@ -334,11 +479,11 @@ export async function tickDeployment(d, { hub, now = Date.now(), fetchFn } = {})
       d.haltedDay = today;
       d.dailyStops = (d.dailyStops || 0) + 1;
       note(d, now, `Daily loss stop: equity $${equity.toFixed(2)} is ${(100 * (1 - equity / d.dayStartEquity)).toFixed(1)}% below today's start; sold everything, no buys until tomorrow (UTC)`);
-      await sellAll(d, hub, now, 'daily loss stop');
+      await sellAll(d, ctx, now, 'daily loss stop');
       fills += d.lastSellAllFills || 0;
     }
     if (d.risk.floorPct > 0 && equity <= d.capital * (1 - d.risk.floorPct)) {
-      await sellAll(d, hub, now, 'drawdown floor');
+      await sellAll(d, ctx, now, 'drawdown floor');
       if (!Object.keys(d.positions).length) {
         d.status = 'stopped';
         d.stoppedAt = now;
@@ -347,7 +492,7 @@ export async function tickDeployment(d, { hub, now = Date.now(), fetchFn } = {})
       }
     } else {
       // 4. the strategy, once per closed bar
-      fills += (await decide(d, strategy, hub, now, fetchFn, d.haltedDay === today)).length;
+      fills += (await decide(d, strategy, ctx, now, fetchFn, d.haltedDay === today)).length;
     }
     // 5. record
     equity = equityOf(d);
@@ -388,14 +533,15 @@ function refuseWhileKilled() {
  * On: pauses every running deployment (marked pausedByKill) and, with flatten, sells
  * everything in every deployment that is not stopped. Off: resumes the ones it paused.
  */
-export const setKill = ({ active, flatten = false, reason = '' }, { hub, now = Date.now() } = {}) => withLock(async () => {
+export const setKill = ({ active, flatten = false, reason = '' }, { hub, clientFor, now = Date.now() } = {}) => withLock(async () => {
+  const ctx = makeCtx({ hub, clientFor });
   const records = listDeploymentRecords();
   const changed = [];
   if (active) {
     for (const d of records) {
       if (d.status === 'stopped') continue;
       if (d.status === 'running') { d.status = 'paused'; d.pausedByKill = true; }
-      if (flatten) await sellAll(d, hub, now, 'kill switch');
+      if (flatten) await sellAll(d, ctx, now, 'kill switch');
       note(d, now, `Kill switch on${flatten ? ': sold everything' : ''}${reason ? ` (${reason})` : ''}`);
       d.equity = equityOf(d);
       writeDeployment(d);
@@ -443,7 +589,8 @@ export const createDeployments = (input, { now = Date.now() } = {}) => withLock(
   return made;
 });
 
-export const setStatus = (id, status, { hub, now = Date.now() } = {}) => withLock(async () => {
+export const setStatus = (id, status, { hub, clientFor, now = Date.now() } = {}) => withLock(async () => {
+  const ctx = makeCtx({ hub, clientFor });
   const d = readDeployment(id);
   if (!d) throw new Error('Deployment not found');
   if (d.status === 'stopped') throw new Error('This deployment is stopped for good; start a new one instead');
@@ -453,7 +600,7 @@ export const setStatus = (id, status, { hub, now = Date.now() } = {}) => withLoc
     d.pausedByKill = false;
     note(d, now, status === 'paused' ? 'paused: holds its coins, no new decisions or stops' : 'resumed');
   } else if (status === 'stopped') {
-    await sellAll(d, hub, now, 'stopped by you');
+    await sellAll(d, ctx, now, 'stopped by you');
     if (Object.keys(d.positions).length) {
       writeDeployment(d);
       throw new Error('Could not sell everything; nothing was stopped. Try again.');
@@ -480,17 +627,58 @@ export const deleteDeployment = (id) => withLock(() => {
 });
 
 /** Ticks every running deployment (or the ids given). */
-export const tickAll = ({ hub, now = Date.now(), fetchFn, ids } = {}) => withLock(async () => {
+export const tickAll = ({ hub, now = Date.now(), fetchFn, ids, clientFor } = {}) => withLock(async () => {
   const out = [];
   if (readKill().active) return out;
+  const ctx = makeCtx({ hub, clientFor });
   for (const d of listDeploymentRecords()) {
     if (d.status !== 'running' || (ids && !ids.includes(d.id))) continue;
-    await tickDeployment(d, { hub, now, fetchFn });
+    await tickDeployment(d, { hub, now, fetchFn, ctx });
     writeDeployment(d);
     out.push({ id: d.id, equity: d.equity, fills: d.lastTickFills ?? 0, error: d.lastError });
   }
-  return out;
+  const recon = await reconcileTestnet(ctx, now);
+  return Object.assign(out, { reconciliation: recon });
 });
+
+/**
+ * The test exchange account must hold at least what the deployments say they hold:
+ * per coin, the sum over deployments; in USDT, the deployments' cash. A deployment that
+ * holds a coin the account is short of is paused, with a note. Returns the comparison.
+ */
+export async function reconcileTestnet(ctx, now = Date.now()) {
+  const deps = listDeploymentRecords().filter((d) => d.mode === 'testnet' && d.status !== 'stopped');
+  if (!deps.length) return null;
+  let account;
+  try {
+    account = (await ctx.client().balances()).balances;
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+  const want = {};
+  for (const d of deps) {
+    want.USDT = (want.USDT || 0) + d.cash;
+    for (const p of Object.values(d.positions)) {
+      const asset = p.symbol.replace(/USDT$/, '');
+      want[asset] = (want[asset] || 0) + p.qty;
+    }
+  }
+  const short = [];
+  for (const [asset, qty] of Object.entries(want)) {
+    const have = (account[asset]?.free ?? 0) + (account[asset]?.locked ?? 0);
+    if (qty > have * 1.001 + 1e-8) short.push({ asset, deployments: qty, account: have });
+  }
+  for (const sh of short) {
+    for (const d of deps) {
+      const holds = sh.asset === 'USDT' ? d.cash > 0 : Object.values(d.positions).some((p) => p.symbol === `${sh.asset}USDT`);
+      if (!holds || d.status !== 'running') continue;
+      d.status = 'paused';
+      note(d, now, `Paused: the deployments hold ${sh.deployments} ${sh.asset} but the test exchange account has ${sh.account}. Check the account, then resume.`);
+      writeDeployment(d);
+    }
+  }
+  return { ok: !short.length, short, checkedAt: now };
+}
 
 /** List view: everything but the long arrays, with a thinned curve for a sparkline. */
 export function summarise(d) {
