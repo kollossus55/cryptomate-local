@@ -1,0 +1,253 @@
+/**
+ * V7 workbench tests (docs/rebuild/v7-plan.md, phase 1): indicators, settings,
+ * backtest timing and costs, stops, the floor, no lookahead in any library strategy,
+ * the candle cache, and the workbench actions (trial log, saved runs).
+ */
+import assert from 'node:assert';
+import { mkdtempSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { configureV7Bars, refreshBars, readCachedBars, TF_MS } from '../shared/trading/v7Bars.js';
+import { sma, rsi, priorMax, priorMin, roc, V7_STRATEGIES, getV7Strategy, resolveParams } from '../shared/trading/v7Strategies.js';
+import { runBacktest, resolveSettings, neighbours, DEFAULT_RISK } from '../shared/trading/v7Backtest.js';
+import { handleWorkbench } from '../shared/trading/v7Workbench.js';
+import { readTrials } from '../shared/trading/v7Store.js';
+
+let passed = 0, failed = 0;
+const pending = [];
+const test = (name, fn) => {
+  pending.push((async () => {
+    try { await fn(); passed++; console.log(`  PASS  ${name}`); }
+    catch (e) { failed++; console.log(`  FAIL  ${name}\n        ${e.stack.split('\n').slice(0, 3).join('\n        ')}`); }
+  }));
+};
+
+const H = TF_MS['1h'];
+const T0 = Date.UTC(2025, 0, 1);
+
+/** Bars following a list of closes; open = previous close, high/low 1% around. */
+function bars(closes, { t0 = T0, ms = H } = {}) {
+  return closes.map((c, i) => {
+    const o = i ? closes[i - 1] : c;
+    return { t: t0 + i * ms, o, h: Math.max(o, c) * 1.01, l: Math.min(o, c) * 0.99, c, v: 1, qv: c };
+  });
+}
+const wave = (n, base = 100, amp = 0.15, period = 40, drift = 0) =>
+  Array.from({ length: n }, (_, i) => base * (1 + amp * Math.sin((2 * Math.PI * i) / period) + drift * i));
+
+const NO_COST = { feePct: 0, slipPct: 0 };
+
+// ---------- indicators ----------
+
+test('sma: average of the last n, NaN before', () => {
+  const v = sma([1, 2, 3, 4, 5], 3);
+  assert.ok(Number.isNaN(v[1]));
+  assert.deepStrictEqual([v[2], v[3], v[4]], [2, 3, 4]);
+});
+
+test('rsi: 100 on a straight rise, 0 on a straight fall', () => {
+  assert.strictEqual(rsi([1, 2, 3, 4, 5, 6], 3)[5], 100);
+  assert.strictEqual(rsi([6, 5, 4, 3, 2, 1], 3)[5], 0);
+});
+
+test('priorMax / priorMin exclude the current bar', () => {
+  assert.strictEqual(priorMax([1, 5, 2, 9], 2)[3], 5);
+  assert.strictEqual(priorMin([4, 1, 3, 0], 2)[3], 1);
+  assert.ok(Math.abs(roc([100, 110, 121], 2)[2] - 0.21) < 1e-12);
+});
+
+// ---------- settings ----------
+
+test('resolveParams: defaults, clamping, and coin names', () => {
+  const s = getV7Strategy('sma_trend');
+  assert.deepStrictEqual(resolveParams(s, {}), { symbols: ['BTCUSDT', 'ETHUSDT'], len: 100 });
+  const p = resolveParams(s, { symbols: 'btc, sol  doge', len: 9999 });
+  assert.deepStrictEqual(p.symbols, ['BTCUSDT', 'SOLUSDT', 'DOGEUSDT']);
+  assert.strictEqual(p.len, 400);
+  assert.throws(() => resolveParams(s, { symbols: '' }), /at least one coin/);
+  assert.throws(() => resolveParams(s, { len: 'abc' }), /not a number/);
+});
+
+test('resolveSettings: clamps costs and risk, fills defaults', () => {
+  const { costs, risk } = resolveSettings({ costs: { feePct: 5 }, risk: { stopLossPct: -1, maxPositionPct: 0 } });
+  assert.strictEqual(costs.feePct, 0.01);
+  assert.strictEqual(costs.slipPct, 0.0005);
+  assert.strictEqual(risk.stopLossPct, 0);
+  assert.strictEqual(risk.maxPositionPct, 0.01);
+});
+
+test('every library strategy has valid settings and runs on its timeframes', () => {
+  assert.ok(V7_STRATEGIES.length >= 9);
+  for (const s of V7_STRATEGIES) {
+    const p = resolveParams(s, {});
+    assert.ok(p.symbols.length > 0, s.id);
+    for (const tf of s.timeframes) assert.ok(TF_MS[tf], `${s.id} ${tf}`);
+  }
+});
+
+// ---------- backtest timing and accounting ----------
+
+test('buy and hold: decided at the first close, filled at the next open', () => {
+  const closes = [100, 110, 121, 133.1];
+  const r = runBacktest({ strategy: getV7Strategy('buy_hold'), params: { symbols: ['BTCUSDT'] }, bars: new Map([['BTCUSDT', bars(closes)]]), tf: '1h', costs: NO_COST });
+  assert.strictEqual(r.fills.length, 1);
+  assert.strictEqual(r.fills[0].t, T0 + H);
+  assert.strictEqual(r.fills[0].price, 100); // bar 1 opens at bar 0's close
+  assert.ok(Math.abs(r.summary.finalEquity - 13310) < 1e-6);
+  assert.strictEqual(r.summary.openPositions, 1);
+});
+
+test('fees and slippage are charged on both sides, and double costs cost more', () => {
+  const b = new Map([['BTCUSDT', bars(wave(300))]]);
+  const args = { strategy: getV7Strategy('sma_trend'), params: { symbols: ['BTCUSDT'], len: 10 }, bars: b, tf: '1h' };
+  const free = runBacktest({ ...args, costs: NO_COST }).summary;
+  const one = runBacktest({ ...args, costs: { feePct: 0.001, slipPct: 0.0005 } }).summary;
+  const two = runBacktest({ ...args, costs: { feePct: 0.001, slipPct: 0.0005 }, costMultiplier: 2 }).summary;
+  assert.ok(free.closedTrades > 3);
+  assert.ok(one.finalEquity < free.finalEquity && two.finalEquity < one.finalEquity);
+  assert.ok(one.feesPaid > 0 && Math.abs(two.feesPaid / one.feesPaid - 2) < 0.2);
+});
+
+test('buys never spend more cash than there is', () => {
+  const b = new Map(['AAUSDT', 'BBUSDT', 'CCUSDT'].map((s, k) => [s, bars(wave(200, 100, 0.2, 30 + k * 7))]));
+  const r = runBacktest({ strategy: getV7Strategy('momentum_rotation'), params: resolveParams(getV7Strategy('momentum_rotation'), { symbols: 'AA,BB,CC', lookback: 5, top: 3, every: 1 }), bars: b, tf: '1h' });
+  for (const p of r.curve) assert.ok(p.equity > 0);
+  assert.ok(r.fills.length > 10);
+});
+
+test('stop-loss fills at the stop level, or at the open on a gap, then waits for the signal to reset', () => {
+  const closes = [100, 100, 100, 100, 100, 96, 80, 80, 80];
+  const b = bars(closes);
+  b[6].o = 85; b[6].l = 79; // gap below the 10% stop at 90
+  const strat = getV7Strategy('buy_hold');
+  const r = runBacktest({ strategy: strat, params: { symbols: ['BTCUSDT'] }, bars: new Map([['BTCUSDT', b]]), tf: '1h', costs: NO_COST, risk: { ...DEFAULT_RISK, stopLossPct: 0.10 } });
+  const stop = r.fills.find((f) => f.reason === 'stop-loss');
+  assert.ok(stop, 'stopped');
+  assert.strictEqual(stop.price, 85);
+  assert.strictEqual(r.fills.filter((f) => f.side === 'buy').length, 1);
+
+  const r2 = runBacktest({ strategy: strat, params: { symbols: ['BTCUSDT'] }, bars: new Map([['BTCUSDT', bars([100, 100, 100, 95, 88, 88])]]), tf: '1h', costs: NO_COST, risk: { ...DEFAULT_RISK, stopLossPct: 0.10 } });
+  assert.strictEqual(r2.fills.find((f) => f.reason === 'stop-loss').price, 90);
+});
+
+test('a stopped coin is not re-bought while the signal stays on', () => {
+  // Trend stays up (close above a 3-bar average) through a dip that trips a 2% stop.
+  const closes = [100, 101, 102, 103, 104, 105, 106, 106.5, 107, 108, 109, 110];
+  const b = bars(closes);
+  b[7].l = 99; // dips through the stop inside the bar, closes higher
+  const r = runBacktest({ strategy: getV7Strategy('sma_trend'), params: { symbols: ['BTCUSDT'], len: 3 }, bars: new Map([['BTCUSDT', b]]), tf: '1h', costs: NO_COST, risk: { ...DEFAULT_RISK, stopLossPct: 0.02 } });
+  const stopAt = r.fills.findIndex((f) => f.reason === 'stop-loss');
+  assert.ok(stopAt >= 0, 'stopped');
+  assert.strictEqual(r.fills.slice(stopAt + 1).filter((f) => f.side === 'buy').length, 0);
+});
+
+test('drawdown floor sells everything at the next open and stops trading', () => {
+  const closes = [100, 100, 100, 90, 75, 70, 120, 150];
+  const r = runBacktest({ strategy: getV7Strategy('buy_hold'), params: { symbols: ['BTCUSDT'] }, bars: new Map([['BTCUSDT', bars(closes)]]), tf: '1h', costs: NO_COST, risk: { ...DEFAULT_RISK, floorPct: 0.2 } });
+  assert.ok(r.stoppedAt);
+  const sell = r.fills.find((f) => f.reason === 'drawdown floor');
+  assert.ok(sell && sell.t > r.stoppedAt);
+  assert.strictEqual(r.summary.openPositions, 0);
+  assert.ok(r.summary.finalEquity < 8000);
+});
+
+test('max position caps a single coin', () => {
+  const r = runBacktest({ strategy: getV7Strategy('buy_hold'), params: { symbols: ['BTCUSDT'] }, bars: new Map([['BTCUSDT', bars([100, 100, 100, 100])]]), tf: '1h', costs: NO_COST, risk: { ...DEFAULT_RISK, maxPositionPct: 0.25 } });
+  assert.ok(Math.abs(r.fills[0].qty * r.fills[0].price - 2500) < 1e-6);
+});
+
+test('no lookahead: every library strategy decides the same on truncated data', () => {
+  const syms = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT'];
+  const full = new Map(syms.map((s, k) => [s, bars(wave(500, 100 + k * 10, 0.2 + k * 0.03, 37 + k * 11, (k - 1) * 0.0005))]));
+  for (const strat of V7_STRATEGIES) {
+    const base = resolveParams(strat, { symbols: syms });
+    const params = { ...base, ...(base.every ? { every: 3 } : {}) };
+    const run = (b) => runBacktest({ strategy: strat, params, bars: b, tf: '1h' });
+    const a = run(full);
+    for (const cut of [250, 400]) {
+      const tEnd = T0 + cut * H;
+      const trunc = new Map([...full].map(([s, arr]) => [s, arr.filter((x) => x.t <= tEnd)]));
+      const b = run(trunc);
+      const before = (fills) => JSON.stringify(fills.filter((f) => f.t <= tEnd).map((f) => [f.t, f.symbol, f.side, f.qty.toFixed(9)]));
+      assert.strictEqual(before(b.fills), before(a.fills), `${strat.id} differs before bar ${cut}`);
+    }
+  }
+});
+
+test('neighbours: one step either side, inside the limits', () => {
+  const s = getV7Strategy('sma_trend');
+  const n = neighbours(s, resolveParams(s, { len: 5 }));
+  assert.deepStrictEqual(n.map((x) => x.len), [15]);
+});
+
+// ---------- candle cache and workbench actions (fake exchange) ----------
+
+function fakeBinance(closes, { t0, ms }) {
+  const rows = closes.map((c, i) => [t0 + i * ms, String(c), String(c * 1.01), String(c * 0.99), String(c), '1', 0, String(c)]);
+  let calls = 0;
+  const fn = async (url) => {
+    calls++;
+    const u = new URL(url);
+    const start = Number(u.searchParams.get('startTime'));
+    const page = rows.filter((r) => r[0] >= start).slice(0, Number(u.searchParams.get('limit')));
+    return { ok: true, json: async () => page };
+  };
+  return { fn, calls: () => calls };
+}
+
+test('refreshBars caches closed bars and only fetches what is new', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'v7bars-'));
+  try {
+    configureV7Bars({ dir });
+    const ms = TF_MS['1d'];
+    const t0 = Date.UTC(2024, 0, 1);
+    const fake = fakeBinance(wave(1500), { t0, ms });
+    const now = t0 + 1200 * ms + ms / 2; // inside bar 1200, which is not closed
+    const r = await refreshBars('BTCUSDT', '1d', { now, historyDays: 2000, fetchFn: fake.fn });
+    assert.strictEqual(r.error, null);
+    assert.strictEqual(r.bars.length, 1200);
+    assert.strictEqual(readCachedBars('BTCUSDT', '1d').length, 1200);
+    const r2 = await refreshBars('BTCUSDT', '1d', { now: now + 3 * ms, historyDays: 2000, fetchFn: fake.fn });
+    assert.strictEqual(r2.fetched, 3);
+    assert.strictEqual(r2.bars.length, 1203);
+    // Asking for more history than the venue has fetches nothing old a second time.
+    const r3 = await refreshBars('BTCUSDT', '1d', { now: now + 3 * ms, historyDays: 3000, fetchFn: fake.fn });
+    assert.strictEqual(r3.fetched, 0);
+    const calls = fake.calls();
+    await refreshBars('BTCUSDT', '1d', { now: now + 3 * ms, historyDays: 3000, fetchFn: fake.fn });
+    assert.strictEqual(fake.calls() - calls, 1); // only the "anything new?" call
+  } finally {
+    configureV7Bars({});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('workbench: backtest logs a trial, saves a run with a scorecard; deleting a run keeps the trial', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'v7wb-'));
+  try {
+    configureV7Bars({ dir });
+    const ms = TF_MS['1d'];
+    const t0 = Date.UTC(2024, 0, 1);
+    const fake = fakeBinance(wave(700, 100, 0.2, 60, 0.001), { t0, ms });
+    const now = t0 + 700 * ms;
+    const list = await handleWorkbench({ action: 'strategies' });
+    assert.strictEqual(list.trialCount, 524);
+    const { run } = await handleWorkbench({ action: 'backtest', strategyId: 'sma_trend', tf: '1d', params: { symbols: 'BTC', len: 20 }, from: t0 + 100 * ms }, { now, fetchFn: fake.fn });
+    assert.ok(run.id && run.summary.bars > 500);
+    assert.strictEqual(run.scorecard.informationOnly, true);
+    assert.deepStrictEqual(run.scorecard.checks.map((c) => c.id), ['D1', 'D2', 'D3', 'D4', 'D5', 'D6', 'D7', 'D8']);
+    assert.strictEqual(readTrials().length, 1);
+    assert.strictEqual((await handleWorkbench({ action: 'runs' })).runs.length, 1);
+    await handleWorkbench({ action: 'deleteRun', id: run.id });
+    assert.strictEqual((await handleWorkbench({ action: 'runs' })).runs.length, 0);
+    assert.strictEqual((await handleWorkbench({ action: 'strategies' })).trialCount, 525);
+    await assert.rejects(handleWorkbench({ action: 'backtest', strategyId: 'nope' }), /Unknown strategy/);
+  } finally {
+    configureV7Bars({});
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+for (const p of pending) await p();
+console.log(`\n${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);

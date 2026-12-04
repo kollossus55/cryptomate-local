@@ -23,7 +23,10 @@ const SRC = path.join(ROOT, 'shared', 'trading');
 const LEGACY_DIRS = ['autoTradingWorker', 'altcoinScannerWorker', 'technicalAnalysis', 'resolveCommitteeOutcomes', 'strategyLabWorker'];
 // V6 folders take every v6*.js, so a new V6 module cannot be silently left out.
 const V6_DIRS = ['v6Engine', 'v6Control'];
-const FUNCTION_DIRS = [...LEGACY_DIRS, ...V6_DIRS];
+// V7 folders take every v7*.js plus the V6 modules they import.
+const V7_DIRS = ['v7Workbench'];
+const V7_DEPS = new Set(['v6Stats.js']);
+const FUNCTION_DIRS = [...LEGACY_DIRS, ...V6_DIRS, ...V7_DIRS];
 
 const header =
   '// GENERATED FILE — DO NOT EDIT.\n' +
@@ -40,7 +43,8 @@ let errors = 0;
 
 for (const dir of FUNCTION_DIRS) {
   const destDir = path.join(ROOT, 'base44', 'functions', dir, 'shared');
-  const isV6 = V6_DIRS.includes(dir);
+  const isV7 = V7_DIRS.includes(dir);
+  const isV6 = V6_DIRS.includes(dir) || isV7;
   if (isV6) mkdirSync(destDir, { recursive: true });
   if (!existsSync(destDir)) {
     console.error(`Missing destination folder (skipping): ${destDir}`);
@@ -48,7 +52,7 @@ for (const dir of FUNCTION_DIRS) {
     continue;
   }
   for (const file of sources) {
-    if (isV6 && !file.startsWith('v6')) continue;
+    if (isV7 ? !(file.startsWith('v7') || V7_DEPS.has(file)) : isV6 && !file.startsWith('v6')) continue;
     const body = readFileSync(path.join(SRC, file), 'utf8');
     // A destination file that is NOT also a source file is not ours to replace
     // (the folders may carry local-only modules); report it so nobody blindly
