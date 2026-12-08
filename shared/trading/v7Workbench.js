@@ -15,6 +15,7 @@
  *   kill / release        the kill switch; updateRisk changes one deployment's limits
  *   keys / saveKeys / deleteKeys   exchange API keys (stage 4: Binance test exchange only); never returns a secret
  *   binanceCheck          runs the step-by-step order check on the Binance test exchange
+ *   customList / customSave / customDelete   the Strategy builder's own strategies (rules as data)
  *
  * Exchange actions use the Binance TEST exchange only in stage 4: free test money.
  *
@@ -27,6 +28,7 @@ import { appendTrial, deleteRun, listRuns, newRunId, readRun, readTrials, saveRu
 import { createMarketHub } from './v6Exchanges.js';
 import { createBinanceClient, runBinanceCheck } from './v7Binance.js';
 import { deleteKeys, keyStatus, loadKeys, saveKeys } from './v7Keys.js';
+import { CUSTOM_INDICATORS, CUSTOM_OPS, FIELD_LABELS, MAX_CUSTOM, deleteCustom, getCustom, readCustom, rulesText, saveCustom } from './v7Custom.js';
 import {
   MIN_ORDER_USD, VENUES, createDeployments, readKill, setKill, updateRisk, deleteDeployment, listDeploymentRecords, readDeployment, readFills, setStatus, summarise, tickAll,
 } from './v7Deploy.js';
@@ -49,6 +51,8 @@ function deployInput(body) {
   return {
     ...body, strategyId: run.strategyId, params: run.params, tf: run.tf,
     risk: body.risk ?? run.risk, fromRun: run.id,
+    // A builder strategy deploys the rules the backtest used, even if edited since.
+    customDef: run.customDef ?? null,
   };
 }
 
@@ -99,6 +103,7 @@ export async function backtestAction(body, { now = Date.now(), fetchFn } = {}) {
   const run = {
     id, ts: now, strategyId: strategy.id, strategyName: strategy.name, family: strategy.family,
     tf, venue, params, costs, risk, initialEquity,
+    customDef: strategy.custom ? getCustom(strategy.id) : undefined,
     summary: s, scorecard: card,
     curve: thinCurve(result.curve),
     fills: result.fills.slice(-500),
@@ -117,6 +122,18 @@ export async function backtestAction(body, { now = Date.now(), fetchFn } = {}) {
 export async function handleWorkbench(body = {}, opts = {}) {
   const hub = opts.hub || sharedHub();
   switch (body.action ?? 'tick') {
+    case 'customList':
+      return {
+        strategies: readCustom().map((d) => ({ ...d, text: rulesText(d) })),
+        indicators: CUSTOM_INDICATORS, ops: CUSTOM_OPS, fieldLabels: FIELD_LABELS, max: MAX_CUSTOM,
+      };
+    case 'customSave': {
+      const def = saveCustom(body.strategy, { now: opts.now });
+      return { strategy: { ...def, text: rulesText(def) } };
+    }
+    case 'customDelete':
+      deleteCustom(body.id);
+      return { deleted: body.id };
     case 'strategies':
       return {
         strategies: describeStrategies(), timeframes: V7_TIMEFRAMES,

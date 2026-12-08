@@ -829,16 +829,20 @@ export function warmupBars(strategy, params) {
   return n + 5;
 }
 
+// User-built strategies (v7Custom.js registers itself here, so this file stays free of storage).
+let extraSource = null;
+export function setStrategySource(src) { extraSource = src; }
+
 export function getV7Strategy(id) {
-  const s = V7_STRATEGIES.find((x) => x.id === id);
+  const s = V7_STRATEGIES.find((x) => x.id === id) || extraSource?.get(id);
   if (!s) throw new Error(`Unknown strategy ${id}`);
   return s;
 }
 
 /** What the UI needs to draw a strategy's settings form. */
 export function describeStrategies() {
-  return V7_STRATEGIES.map((s) => ({
-    id: s.id, name: s.name, family: s.family, description: s.description,
+  return [...V7_STRATEGIES, ...(extraSource?.list() ?? [])].map((s) => ({
+    id: s.id, name: s.name, family: s.family, description: s.description, custom: Boolean(s.custom),
     timeframes: s.timeframes, defaultTimeframe: s.defaultTimeframe, params: s.params,
   }));
 }

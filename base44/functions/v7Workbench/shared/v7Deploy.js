@@ -41,6 +41,7 @@ import { getV7Strategy, resolveParams, warmupBars } from './v7Strategies.js';
 import { ordersFor, resolveSettings, targetWeights } from './v7Backtest.js';
 import { createBinanceClient, orderEffect } from './v7Binance.js';
 import { keyStatus, loadKeys } from './v7Keys.js';
+import { compileCustom, getCustom } from './v7Custom.js';
 import { createHash } from 'node:crypto';
 
 export const MODES = Object.freeze(['paper', 'testnet']);
@@ -127,14 +128,21 @@ const note = (d, now, text) => {
 
 /**
  * A new paper deployment. Throws on anything invalid.
- * @param {{ strategyId, params?, tf?, venue, capital, risk?, feePct?, name?, mode?, fromRun?, now? }} a
+ * A strategy from the Strategy builder runs from a copy of its rules (customDef), taken now
+ * or passed in from a saved backtest, so later edits never change a running deployment.
+ * @param {{ strategyId, params?, tf?, venue, capital, risk?, feePct?, name?, mode?, fromRun?, customDef?, now? }} a
  */
-export function newDeployment({ strategyId, params = {}, tf, venue, capital, risk = {}, feePct, name, mode = 'paper', fromRun = null, now = Date.now() }) {
+export function newDeployment({ strategyId, params = {}, tf, venue, capital, risk = {}, feePct, name, mode = 'paper', fromRun = null, customDef = null, now = Date.now() }) {
   if (mode === 'live') throw new Error('Live trading is not available yet: it arrives in stage 5 of the rebuild. Use paper, or the Binance test exchange.');
   if (!MODES.includes(mode)) throw new Error(`Unknown mode ${mode}`);
   if (mode === 'testnet' && venue !== 'binance') throw new Error('The test exchange mode is for Binance only');
   if (mode === 'testnet' && !keyStatus().binance?.testnet?.saved) throw new Error('Save a Binance test exchange key on the Exchange keys page first');
-  const strategy = getV7Strategy(strategyId);
+  let def = null;
+  if (String(strategyId).startsWith('custom_')) {
+    def = customDef && customDef.id === strategyId ? customDef : getCustom(strategyId);
+    if (!def) throw new Error('That strategy no longer exists in the Strategy builder');
+  }
+  const strategy = def ? compileCustom(def) : getV7Strategy(strategyId);
   const timeframe = tf || strategy.defaultTimeframe;
   if (!strategy.timeframes.includes(timeframe)) throw new Error(`${strategy.name} does not run on ${timeframe}`);
   if (!VENUES[venue]) throw new Error(`Unknown exchange ${venue}`);
@@ -149,6 +157,7 @@ export function newDeployment({ strategyId, params = {}, tf, venue, capital, ris
     strategyId: strategy.id, strategyName: strategy.name, params: resolved, tf: timeframe,
     venue, mode, capital: cap, feePct: fee, risk: resolveSettings({ risk }).risk,
     status: 'running', createdAt: now, fromRun,
+    customDef: def,
     cash: cap, positions: {}, blocked: [],
     startBar: null, lastDecisionBar: null, decisions: 0, missedBars: 0,
     equity: cap, peakEquity: cap, maxDrawdown: 0,
@@ -441,7 +450,7 @@ async function decide(d, strategy, ctx, now, fetchFn, noBuys = false) {
  */
 export async function tickDeployment(d, { hub, now = Date.now(), fetchFn, clientFor, ctx = makeCtx({ hub, clientFor }) } = {}) {
   if (d.status !== 'running') return d;
-  const strategy = getV7Strategy(d.strategyId);
+  const strategy = d.customDef ? compileCustom(d.customDef) : getV7Strategy(d.strategyId);
   d.risk = resolveSettings({ risk: d.risk }).risk; // fills in settings added after it was created
   let fills = 0;
   try {

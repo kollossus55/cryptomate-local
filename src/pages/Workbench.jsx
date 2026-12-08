@@ -204,6 +204,7 @@ export default function Workbench() {
               </select>
             </Field>
             {strategy && <p className="text-xs text-slate-400">{strategy.description}</p>}
+            <p className="text-xs text-slate-500">Want your own? <Link className="text-sky-400 underline" to={createPageUrl("StrategyBuilder")}>Build a strategy from rules</Link>.</p>
             <Field label="Timeframe (one bar)">
               <select className={sel} value={tf} onChange={(e) => pickTf(e.target.value)}>
                 {(strategy?.timeframes || []).map((x) => <option key={x} value={x}>{x}</option>)}

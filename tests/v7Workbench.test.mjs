@@ -10,6 +10,7 @@ import path from 'node:path';
 import { configureV7Bars, refreshBars, readCachedBars, TF_MS } from '../shared/trading/v7Bars.js';
 import { sma, rsi, priorMax, priorMin, roc, emaFinite, atr, V7_STRATEGIES, getV7Strategy, resolveParams, compositeVoteSeries, COMPOSITE_MEMBERS, COMPOSITE_WARMUP, sessionVwap } from '../shared/trading/v7Strategies.js';
 import { compositeComponent } from '../shared/trading/signalEngine.js';
+import { validateCustom, compileCustom, saveCustom, readCustom, rulesText } from '../shared/trading/v7Custom.js';
 import { runBacktest, resolveSettings, neighbours, DEFAULT_RISK } from '../shared/trading/v7Backtest.js';
 import { handleWorkbench } from '../shared/trading/v7Workbench.js';
 import { readTrials } from '../shared/trading/v7Store.js';
@@ -907,6 +908,113 @@ test('composite with filter and volatility stop: live decisions match the backte
   // The stop changes the trades compared with the plain version.
   const plain = runBacktest({ strategy: g, params: resolveParams(g, { symbols: 'BTC', enter: 5, exitBelow: 4 }), bars: new Map([['BTCUSDT', bars(closes, { t0, ms })]]), tf: '1d', from: t0 + startBar * ms, costs: NO_COST });
   assert.notDeepStrictEqual(plain.fills.map((f) => f.t), bt.fills.map((f) => f.t));
+}));
+
+
+// ---------- Strategy builder ----------
+
+const trendDef = (len = 20) => ({ name: 'My trend', symbols: 'BTC', buy: { match: 'all', conds: [{ left: { ind: 'close' }, op: '>', right: { ind: 'sma', len } }] }, sell: { match: 'any', conds: [] } });
+
+test('builder: rules are checked against the catalogue', () => {
+  assert.throws(() => validateCustom({ ...trendDef(), name: 'x' }), /name/);
+  assert.throws(() => validateCustom({ ...trendDef(), buy: { conds: [] } }), /at least one buy rule/);
+  assert.throws(() => validateCustom({ ...trendDef(), buy: { conds: [{ left: { ind: 'eval' }, op: '>', right: { num: 1 } }] } }), /unknown indicator/);
+  assert.throws(() => validateCustom({ ...trendDef(), buy: { conds: [{ left: { ind: 'rsi', len: 14 }, op: '!=', right: { num: 1 } }] } }), /unknown comparison/);
+  assert.throws(() => validateCustom({ ...trendDef(), buy: { conds: [{ left: { num: 3 }, op: '>', right: { num: 1 } }] } }), /left side must be an indicator/);
+  assert.throws(() => validateCustom({ ...trendDef(), buy: { conds: [{ left: { ind: 'sma', len: 2.5 }, op: '>', right: { num: 1 } }] } }), /whole number/);
+  assert.throws(() => validateCustom({ ...trendDef(), buy: { conds: [{ left: { ind: 'macd', fast: 30, slow: 10 }, op: '>', right: { num: 0 } }] } }), /fast length/);
+  const d = validateCustom(trendDef(), { now: 5 });
+  assert.strictEqual(d.id, 'custom_my_trend');
+  assert.deepStrictEqual(d.symbols, ['BTCUSDT']);
+  assert.strictEqual(rulesText(d), 'Buy when close is above SMA(20). Sell when the buy rules stop matching.');
+  assert.strictEqual(validateCustom(trendDef(), { existing: [d] }).id, 'custom_my_trend_2');
+});
+
+test('builder: "close above SMA" trades exactly like the built-in trend strategy, settings included', () => {
+  const def = validateCustom(trendDef(20), { now: 1 });
+  const custom = compileCustom(def);
+  const b = new Map([['BTCUSDT', bars(wave(600, 100, 0.25, 70))]]);
+  for (const len of [20, 35]) {
+    const mine = runBacktest({ strategy: custom, params: resolveParams(custom, { symbols: 'BTC', b1_r_len: len }), bars: b, tf: '1h', costs: NO_COST });
+    const built = runBacktest({ strategy: getV7Strategy('sma_trend'), params: resolveParams(getV7Strategy('sma_trend'), { symbols: 'BTC', len }), bars: b, tf: '1h', costs: NO_COST });
+    assert.ok(mine.fills.length > 4);
+    assert.deepStrictEqual(mine.fills.map((f) => `${f.t}:${f.side}`), built.fills.map((f) => `${f.t}:${f.side}`), `len ${len}`);
+  }
+  assert.ok(neighbours(custom, resolveParams(custom, { symbols: 'BTC' })).some((x) => x.__changed.startsWith('b1_r_len')));
+});
+
+test('builder: crossings, sell rules, any/all, and no lookahead', () => {
+  const def = validateCustom({
+    name: 'Cross', symbols: 'BTC',
+    buy: { match: 'all', conds: [{ left: { ind: 'ema', len: 9 }, op: 'crosses_above', right: { ind: 'ema', len: 21 } }, { left: { ind: 'rsi', len: 14 }, op: '<', right: { num: 80 } }] },
+    sell: { match: 'any', conds: [{ left: { ind: 'ema', len: 9 }, op: 'crosses_below', right: { ind: 'ema', len: 21 } }, { left: { ind: 'close' }, op: '<', right: { ind: 'bb_lower', len: 20, mult: 2 } }] },
+  }, { now: 2 });
+  const strat = compileCustom(def);
+  const closes = wave(700, 100, 0.25, 80, 0.0003);
+  const full = runBacktest({ strategy: strat, params: resolveParams(strat, {}), bars: new Map([['BTCUSDT', bars(closes)]]), tf: '1h', costs: NO_COST });
+  assert.ok(full.fills.filter((f) => f.side === 'buy').length >= 3 && full.fills.some((f) => f.side === 'sell'));
+  const cut = 450;
+  const part = runBacktest({ strategy: strat, params: resolveParams(strat, {}), bars: new Map([['BTCUSDT', bars(closes.slice(0, cut))]]), tf: '1h', costs: NO_COST });
+  const upTo = (r) => r.fills.filter((f) => f.t < T0 + (cut - 1) * H).map((f) => `${f.t}:${f.side}`);
+  assert.deepStrictEqual(upTo(part), upTo(full), 'decisions before the cut do not depend on later bars');
+  // Every indicator in the catalogue compiles and runs.
+  for (const ind of ['open', 'high', 'low', 'volume', 'macd', 'macd_signal', 'macd_hist', 'bb_mid', 'bb_upper', 'atr', 'roc', 'highest', 'lowest', 'vwap']) {
+    const d = validateCustom({ name: `All ${ind}`, symbols: 'BTC', buy: { conds: [{ left: { ind }, op: '>', right: { num: 0 } }] } }, { now: 3 });
+    runBacktest({ strategy: compileCustom(d), params: resolveParams(compileCustom(d), {}), bars: new Map([['BTCUSDT', bars(closes.slice(0, 200))]]), tf: '1h', costs: NO_COST });
+  }
+});
+
+test('builder: saved strategies appear in the library, backtest, deploy from a copy, survive edits and deletion', () => inTemp(async () => {
+  const ms = TF_MS['1d'];
+  const t0 = Date.UTC(2024, 0, 1);
+  const closes = wave(500, 100, 0.25, 60, 0.0005);
+  const fake = fakeBinance(closes, { t0, ms });
+  const now = t0 + 500 * ms + 60_000;
+  const hub = fakeHub({ BTCUSDT: closes.at(-1) });
+  const { strategy } = await handleWorkbench({ action: 'customSave', strategy: trendDef(20) }, { now });
+  assert.ok((await handleWorkbench({ action: 'strategies' })).strategies.some((x) => x.id === strategy.id && x.custom && x.family === 'My strategies'));
+  const { run } = await handleWorkbench({ action: 'backtest', strategyId: strategy.id, tf: '1d', params: { symbols: 'BTC' }, from: t0 + 100 * ms }, { now, fetchFn: fake.fn, hub });
+  assert.strictEqual(run.customDef.id, strategy.id);
+  const { deployments: [dep] } = await handleWorkbench({ action: 'deploy', runId: run.id, venues: ['binance'], capital: 300 }, { now, hub });
+  // Edit the rules to something that never buys, then delete the strategy: the deployment keeps its copy.
+  await handleWorkbench({ action: 'customSave', strategy: { ...trendDef(20), id: strategy.id, buy: { conds: [{ left: { ind: 'close' }, op: '<', right: { num: -1 } }] } } }, { now: now + 1 });
+  await handleWorkbench({ action: 'customDelete', id: strategy.id });
+  assert.strictEqual(readCustom().length, 0);
+  await handleWorkbench({ action: 'tick' }, { now, fetchFn: fake.fn, hub });
+  const d = readDeployment(dep.id);
+  assert.strictEqual(d.lastError, null);
+  assert.strictEqual(d.customDef.buy.conds[0].right.ind, 'sma');
+  const plainTrendOn = closes.at(-2) > closes.slice(-21, -1).reduce((a, x) => a + x, 0) / 20;
+  assert.strictEqual(Boolean(d.positions.BTCUSDT), plainTrendOn, 'traded by the original rules');
+  await assert.rejects(handleWorkbench({ action: 'deploy', strategyId: strategy.id, venues: ['binance'], capital: 300 }, { now, hub }), /no longer exists/);
+}));
+
+test('builder: live decisions match the backtest bar for bar', () => inTemp(async () => {
+  const ms = TF_MS['1h'];
+  const t0 = Date.UTC(2025, 5, 1);
+  const closes = wave(900, 100, 0.25, 60);
+  const fake = fakeBinance(closes, { t0, ms });
+  const def = saveCustom({
+    name: 'RSI band', symbols: 'BTC',
+    buy: { match: 'all', conds: [{ left: { ind: 'rsi', len: 14 }, op: 'crosses_above', right: { num: 35 } }] },
+    sell: { match: 'any', conds: [{ left: { ind: 'rsi', len: 14 }, op: '>', right: { num: 65 } }, { left: { ind: 'close' }, op: '<', right: { ind: 'lowest', len: 10 } }] },
+  }, { now: 1 });
+  const strat = compileCustom(def);
+  const params = resolveParams(strat, {});
+  const prices = { BTCUSDT: 0 };
+  const hub = { async ticker(sym) { return { price: prices[sym] }; }, async book(sym) { const q = prices[sym]; return { bids: [[q, 1e12]], asks: [[q, 1e12]] }; } };
+  const d = newDeployment({ strategyId: def.id, params, tf: '1h', venue: 'binance', capital: 1000, feePct: 0, now: t0 });
+  const live = [];
+  for (let i = 500; i < 899; i++) {
+    prices.BTCUSDT = closes[i];
+    const before = d.recentFills.length;
+    await tickDeployment(d, { hub, now: t0 + (i + 1) * ms + 30_000, fetchFn: fake.fn });
+    for (const f of d.recentFills.slice(before)) live.push(`${i}:${f.side}`);
+  }
+  const bt = runBacktest({ strategy: strat, params, bars: new Map([['BTCUSDT', bars(closes, { t0, ms })]]), tf: '1h', from: t0 + 500 * ms, costs: NO_COST });
+  const fromBt = bt.fills.map((f) => `${Math.round((f.t - t0) / ms) - 1}:${f.side}`);
+  assert.ok(live.length >= 4, `only ${live.length}`);
+  assert.deepStrictEqual(live, fromBt);
 }));
 
 for (const p of pending) await p();
