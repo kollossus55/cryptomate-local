@@ -31,10 +31,12 @@ export const DEFAULT_COSTS = Object.freeze({ feePct: 0.001, slipPct: 0.0005 });
  *   floorPct        account this far below its start: sell everything and stop for good
  *   dailyLossPct    account this far below where the UTC day began: sell everything, no buys until tomorrow
  *   maxOrderUsd     largest single buy, in dollars
+ *   maxHoldBars     time exit: sell a coin once it has been held this many bars (0 = off).
+ *                   Like a stop, the coin is not bought again until the strategy's signal resets.
  */
-export const DEFAULT_RISK = Object.freeze({ stopLossPct: 0, takeProfitPct: 0, maxPositionPct: 1, floorPct: 0, dailyLossPct: 0, maxOrderUsd: 0 });
+export const DEFAULT_RISK = Object.freeze({ stopLossPct: 0, takeProfitPct: 0, maxPositionPct: 1, floorPct: 0, dailyLossPct: 0, maxOrderUsd: 0, maxHoldBars: 0 });
 export const RISK_BOUNDS = Object.freeze({
-  stopLossPct: [0, 0.9], takeProfitPct: [0, 10], maxPositionPct: [0.01, 1], floorPct: [0, 0.95], dailyLossPct: [0, 0.9], maxOrderUsd: [0, 1e7],
+  stopLossPct: [0, 0.9], takeProfitPct: [0, 10], maxPositionPct: [0.01, 1], floorPct: [0, 0.95], dailyLossPct: [0, 0.9], maxOrderUsd: [0, 1e7], maxHoldBars: [0, 10000],
 });
 /** V6 research trials (docs/rebuild, frozen 2026-11-16). V7 backtests add to this. */
 export const V6_TRIAL_COUNT = 524;
@@ -50,7 +52,10 @@ export function resolveSettings({ costs = {}, risk = {} } = {}) {
       feePct: clamp(costs.feePct, 0, 0.01, DEFAULT_COSTS.feePct),
       slipPct: clamp(costs.slipPct, 0, 0.02, DEFAULT_COSTS.slipPct),
     },
-    risk: Object.fromEntries(Object.entries(RISK_BOUNDS).map(([k, [lo, hi]]) => [k, clamp(risk[k], lo, hi, DEFAULT_RISK[k])])),
+    risk: Object.fromEntries(Object.entries(RISK_BOUNDS).map(([k, [lo, hi]]) => {
+      const v = clamp(risk[k], lo, hi, DEFAULT_RISK[k]);
+      return [k, k === 'maxHoldBars' ? Math.round(v) : v];
+    })),
   };
 }
 
@@ -250,6 +255,18 @@ export function runBacktest({
       continue;
     }
 
+    // 4c. time exit: held maxHoldBars bars at this close -> sell at the next open
+    const timedOut = new Set();
+    if (stoppedAt == null && risk.maxHoldBars > 0) {
+      for (const [s, p] of pos) {
+        if (T - p.entryT >= (risk.maxHoldBars - 1) * ms) {
+          pending.set(s, { w: 0, equity, reason: 'time exit' });
+          blocked.add(s);
+          timedOut.add(s);
+        }
+      }
+    }
+
     // 5. decide at the close (nothing decided at the last bar could fill)
     if (stoppedAt != null || k === times.length - 1) continue;
     const ctx = {
@@ -266,6 +283,7 @@ export function runBacktest({
     const changes = new Set(ordersFor({ weights, values, equity, minTradePct }).map((o) => o.symbol));
     const halted = haltedDay === day;
     for (const s of traded) {
+      if (timedOut.has(s)) continue;
       // While the daily stop is on, only sells go through.
       if (changes.has(s) && !(halted && weights[s] * equity > (values.get(s) ?? 0))) pending.set(s, { w: weights[s], equity });
       else if (!halted || !pending.get(s)?.reason) pending.delete(s);
@@ -307,7 +325,7 @@ export function runBacktest({
       avgInvested: investedSum / curve.length,
       stopLosses: closed.filter((c) => c.reason === 'stop-loss').length,
       takeProfits: closed.filter((c) => c.reason === 'take-profit').length,
-      floorHit: stoppedAt, dailyStops,
+      floorHit: stoppedAt, dailyStops, timeExits: fills.filter((f) => f.reason === 'time exit').length,
       profitBySymbol: bySymbol, profitByYear: byYear,
       topCoin: topCoin.key, topCoinShare: topCoin.share, topYear: topYear.key, topYearShare: topYear.share,
     },

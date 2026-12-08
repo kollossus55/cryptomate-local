@@ -468,6 +468,19 @@ export async function tickDeployment(d, { hub, now = Date.now(), fetchFn, client
         }
       }
     }
+    // 2b. time exit: held maxHoldBars bars (counted from the bar it was bought in), as in the backtest
+    if (d.risk.maxHoldBars > 0) {
+      const ms = TF_MS[d.tf];
+      for (const p of Object.values({ ...d.positions })) {
+        if (now < Math.floor(p.entryT / ms) * ms + d.risk.maxHoldBars * ms) continue;
+        try {
+          if (await fill(d, ctx, now, { symbol: p.symbol, side: 'sell', qty: p.qty, reason: 'time exit' })) fills++;
+          if (!d.blocked.includes(p.symbol)) d.blocked.push(p.symbol);
+        } catch (e) {
+          note(d, now, `${p.symbol}: time exit could not fill (${e.message}); will retry`);
+        }
+      }
+    }
     // 3. drawdown floor, then the daily loss stop
     let equity = equityOf(d);
     const today = new Date(now).toISOString().slice(0, 10);

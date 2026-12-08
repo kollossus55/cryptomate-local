@@ -26,6 +26,7 @@ const FIELDS = [
   { key: "floorPct", label: "Drawdown floor %", pct: true },
   { key: "dailyLossPct", label: "Daily loss stop %", pct: true },
   { key: "maxOrderUsd", label: "Max order $", pct: false },
+  { key: "maxHoldBars", label: "Time exit (bars)", pct: false },
 ];
 const toForm = (risk) => Object.fromEntries(FIELDS.map((f) => [f.key, f.pct ? +((risk?.[f.key] ?? 0) * 100).toFixed(4) : risk?.[f.key] ?? 0]));
 const fromForm = (form) => Object.fromEntries(FIELDS.map((f) => [f.key, f.pct ? Number(form[f.key]) / 100 : Number(form[f.key])]));
@@ -44,7 +45,7 @@ function LimitsRow({ d, onSaved }) {
       </td>
       {FIELDS.map((f) => (
         <td key={f.key} className="pr-2">
-          <Input type="number" min="0" step={f.pct ? "0.5" : "10"} disabled={locked} aria-label={`${f.label} for ${d.name}`}
+          <Input type="number" min="0" step={f.pct ? "0.5" : f.key === "maxHoldBars" ? "1" : "10"} disabled={locked} aria-label={`${f.label} for ${d.name}`}
             className="h-8 w-24 bg-slate-950 border-slate-700 text-sm" value={form[f.key]} onChange={(e) => setForm((x) => ({ ...x, [f.key]: e.target.value }))} />
         </td>
       ))}
@@ -126,6 +127,7 @@ export default function Safety() {
             <li><b>Drawdown floor</b>: the account this far below its start sells everything and stops for good.</li>
             <li><b>Daily loss stop</b>: the account this far below where the day began (UTC) sells everything; no buys until the next day.</li>
             <li><b>Max order</b>: the largest single buy in dollars. Orders under $5 are always skipped.</li>
+            <li><b>Time exit</b>: sell a coin once it has been held this many bars of the deployment's timeframe; like a stop, it is not bought again until the strategy's signal resets.</li>
           </ul>
           {stopped.length > 0 && <p className="mt-2 text-xs text-slate-500">{stopped.length} stopped deployment(s) not shown.</p>}
         </CardContent>

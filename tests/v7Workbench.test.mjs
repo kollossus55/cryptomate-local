@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { configureV7Bars, refreshBars, readCachedBars, TF_MS } from '../shared/trading/v7Bars.js';
-import { sma, rsi, priorMax, priorMin, roc, emaFinite, atr, V7_STRATEGIES, getV7Strategy, resolveParams, compositeVoteSeries, COMPOSITE_MEMBERS, COMPOSITE_WARMUP } from '../shared/trading/v7Strategies.js';
+import { sma, rsi, priorMax, priorMin, roc, emaFinite, atr, V7_STRATEGIES, getV7Strategy, resolveParams, compositeVoteSeries, COMPOSITE_MEMBERS, COMPOSITE_WARMUP, sessionVwap } from '../shared/trading/v7Strategies.js';
 import { compositeComponent } from '../shared/trading/signalEngine.js';
 import { runBacktest, resolveSettings, neighbours, DEFAULT_RISK } from '../shared/trading/v7Backtest.js';
 import { handleWorkbench } from '../shared/trading/v7Workbench.js';
@@ -670,7 +670,7 @@ test('test exchange: a lost answer is settled from Binance next tick; a short ac
 
 // ---------- added strategies ----------
 
-const NEW_IDS = ['macd_trend', 'ema_cross', 'atr_breakout', 'dca_dip', 'grid_range', 'rsi_momentum', 'sp500ai_composite'];
+const NEW_IDS = ['macd_trend', 'ema_cross', 'atr_breakout', 'dca_dip', 'grid_range', 'rsi_momentum', 'sp500ai_composite', 'rsi2_dip', 'bb_snap', 'vwap_reversion'];
 
 test('indicators: EMA from the first finite values, Wilder ATR', () => {
   const e = emaFinite([NaN, NaN, 1, 2, 3, 4], 2);
@@ -788,6 +788,69 @@ test('SP500-AI composite: buy and sell vote counts, switched-off votes', () => {
   assert.strictEqual(g.decide({ ...ctx(false), params: p2 }).BTCUSDT, 1);
   assert.strictEqual(g.decide({ ...ctx(false), idx: () => COMPOSITE_WARMUP - 1 }).BTCUSDT, 0, 'nothing before the warmup');
 });
+
+
+// ---------- scalping tools ----------
+
+test('5-minute bars: a supported timeframe everywhere', () => {
+  assert.strictEqual(TF_MS['5m'], 300000);
+  assert.ok(getV7Strategy('rsi2_dip').timeframes.includes('5m'));
+  assert.deepStrictEqual(getV7Strategy('vwap_reversion').timeframes, ['5m', '15m', '1h']);
+  const now = Date.UTC(2026, 0, 1, 10, 7, 30);
+  assert.strictEqual(latestClosedBar('5m', now), Date.UTC(2026, 0, 1, 10, 0));
+  assert.strictEqual(resolveSettings({ risk: { maxHoldBars: 7.6 } }).risk.maxHoldBars, 8);
+});
+
+test('session VWAP: volume-weighted from midnight UTC, restarts each day', () => {
+  const day = Date.UTC(2026, 0, 1);
+  const mk = (t, c, v) => ({ t, o: c, h: c, l: c, c, v });
+  const b = [mk(day - H, 50, 1), mk(day, 100, 1), mk(day + H, 110, 3), mk(day + 2 * H, 90, 0)];
+  const { vwap, barOfDay } = sessionVwap(b);
+  assert.strictEqual(vwap[0], 50);
+  assert.strictEqual(vwap[1], 100);
+  assert.strictEqual(vwap[2], (100 + 330) / 4);
+  assert.strictEqual(vwap[3], (100 + 330) / 4, 'no volume: unchanged');
+  assert.deepStrictEqual([...barOfDay], [0, 0, 1, 2]);
+});
+
+test('backtest: time exit sells after N bars, then waits for the signal to reset', () => {
+  // A steady rise keeps the trend signal on throughout.
+  const closes = Array.from({ length: 60 }, (_, i) => 100 + i);
+  const r = runBacktest({ strategy: getV7Strategy('sma_trend'), params: { symbols: ['BTCUSDT'], len: 5 }, bars: new Map([['BTCUSDT', bars(closes)]]), tf: '1h', costs: NO_COST, risk: { ...DEFAULT_RISK, maxHoldBars: 4 } });
+  const buy = r.fills.find((f) => f.side === 'buy');
+  const exit = r.fills.find((f) => f.reason === 'time exit');
+  assert.ok(exit, 'timed out');
+  assert.strictEqual(exit.t - buy.t, 4 * H, 'held exactly 4 bars');
+  assert.strictEqual(r.fills.filter((f) => f.side === 'buy').length, 1, 'not bought back while the signal stays on');
+  assert.strictEqual(r.summary.timeExits, 1);
+});
+
+test('time exit: live deployments time out on the same bar as the backtest', () => inTemp(async () => {
+  const ms = TF_MS['1h'];
+  const t0 = Date.UTC(2025, 5, 1);
+  const closes = wave(900, 100, 0.25, 60);
+  const fake = fakeBinance(closes, { t0, ms });
+  const startBar = 500;
+  for (const id of ['sma_trend', 'rsi2_dip', 'bb_snap']) {
+    const strat = getV7Strategy(id);
+    const params = resolveParams(strat, { symbols: 'BTC', len: 20, trendLen: 50 });
+    const risk = { ...DEFAULT_RISK, maxHoldBars: 6 };
+    const prices = { BTCUSDT: 0 };
+    const hub = { async ticker(sym) { return { price: prices[sym] }; }, async book(sym) { const q = prices[sym]; return { bids: [[q, 1e12]], asks: [[q, 1e12]] }; } };
+    const d = newDeployment({ strategyId: id, params, tf: '1h', venue: 'binance', capital: 1000, feePct: 0, risk, now: t0 });
+    const live = [];
+    for (let i = startBar; i < 899; i++) {
+      prices.BTCUSDT = closes[i];
+      const before = d.recentFills.length;
+      await tickDeployment(d, { hub, now: t0 + (i + 1) * ms + 30_000, fetchFn: fake.fn });
+      for (const f of d.recentFills.slice(before)) live.push(`${i}:${f.side}:${f.reason}`);
+    }
+    const bt = runBacktest({ strategy: strat, params, bars: new Map([['BTCUSDT', bars(closes, { t0, ms })]]), tf: '1h', from: t0 + startBar * ms, costs: NO_COST, risk });
+    const fromBt = bt.fills.map((f) => `${Math.round((f.t - t0) / ms) - 1}:${f.side}:${f.reason}`);
+    if (id === 'sma_trend') assert.ok(live.some((x) => x.endsWith('time exit')), 'a time exit happened');
+    assert.deepStrictEqual(live, fromBt, `${id}: live ${live.join(' ')} / backtest ${fromBt.join(' ')}`);
+  }
+}));
 
 for (const p of pending) await p();
 console.log(`\n${passed} passed, ${failed} failed`);

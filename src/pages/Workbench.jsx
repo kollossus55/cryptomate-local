@@ -1,5 +1,5 @@
 // V7 strategy workbench (docs/rebuild/v7-plan.md, phase 1): pick a strategy from the
-// library, set it up, backtest it on Binance history (15m, 1h, 4h or 1d) and read the
+// library, set it up, backtest it on Binance history (5m, 15m, 1h, 4h or 1d) and read the
 // scorecard. The scorecard is information only: it never blocks a strategy.
 import React, { useEffect, useMemo, useState } from "react";
 import { base44 } from "@/api/base44Client";
@@ -23,7 +23,18 @@ const call = async (payload) => {
 const errText = (e) => e?.body?.error || e?.message || String(e);
 
 const DAY = 86400000;
-const RANGE_DAYS = { "15m": 365, "1h": 730, "4h": 1460, "1d": 1460 };
+// Fee and slippage presets, in %. Binance's standard fee is 0.1% for limit and market orders alike;
+// the BNB discount makes it 0.075%. A limit order pays no spread or slippage, but may not fill: the
+// "limit, best case" preset assumes every one fills, so its results are an upper bound.
+const COST_PRESETS = [
+  { label: "Market orders", feePct: 0.1, slipPct: 0.05, hint: "Binance standard fee, small slippage (the default)" },
+  { label: "Limit orders, best case", feePct: 0.075, slipPct: 0, hint: "BNB-discounted fee, no slippage, every order fills: an upper bound" },
+  { label: "Zero costs (raw signal check)", feePct: 0, slipPct: 0, hint: "Shows whether the signal has any edge before costs. Not achievable." },
+];
+const costLabel = (c) => (c.feePct === 0 && c.slipPct === 0 ? "zero (raw signal check, not achievable)"
+  : c.slipPct === 0 ? `fee ${(c.feePct * 100).toFixed(3)}%, no slippage (limit orders, best case)`
+  : `fee ${(c.feePct * 100).toFixed(3)}%, slippage ${(c.slipPct * 100).toFixed(3)}%`);
+const RANGE_DAYS = { "5m": 180, "15m": 365, "1h": 730, "4h": 1460, "1d": 1460 };
 const isoDay = (t) => new Date(t).toISOString().slice(0, 10);
 const pct = (v, d = 1) => (v == null || !Number.isFinite(v) ? "—" : `${v >= 0 ? "+" : ""}${(v * 100).toFixed(d)}%`);
 const plain = (v, d = 1) => (v == null || !Number.isFinite(v) ? "—" : `${(v * 100).toFixed(d)}%`);
@@ -138,7 +149,7 @@ export default function Workbench() {
   const [to, setTo] = useState(isoDay(Date.now()));
   const [equity, setEquity] = useState(10000);
   const [costs, setCosts] = useState({ feePct: 0.1, slipPct: 0.05 });
-  const [risk, setRisk] = useState({ stopLossPct: 0, takeProfitPct: 0, maxPositionPct: 100, floorPct: 0, dailyLossPct: 0, maxOrderUsd: 0 });
+  const [risk, setRisk] = useState({ stopLossPct: 0, takeProfitPct: 0, maxPositionPct: 100, floorPct: 0, dailyLossPct: 0, maxOrderUsd: 0, maxHoldBars: 0 });
   const [current, setCurrent] = useState(null);
 
   useEffect(() => {
@@ -156,7 +167,7 @@ export default function Workbench() {
     mutationFn: () => call({
       action: "backtest", strategyId, tf, params, from, to: `${to}T23:59:59Z`, initialEquity: Number(equity),
       costs: { feePct: costs.feePct / 100, slipPct: costs.slipPct / 100 },
-      risk: { stopLossPct: risk.stopLossPct / 100, takeProfitPct: risk.takeProfitPct / 100, maxPositionPct: risk.maxPositionPct / 100, floorPct: risk.floorPct / 100, dailyLossPct: risk.dailyLossPct / 100, maxOrderUsd: Number(risk.maxOrderUsd) },
+      risk: { stopLossPct: risk.stopLossPct / 100, takeProfitPct: risk.takeProfitPct / 100, maxPositionPct: risk.maxPositionPct / 100, floorPct: risk.floorPct / 100, dailyLossPct: risk.dailyLossPct / 100, maxOrderUsd: Number(risk.maxOrderUsd), maxHoldBars: Number(risk.maxHoldBars) },
     }),
     onSuccess: (d) => { setCurrent(d.run); qc.invalidateQueries({ queryKey: ["v7"] }); },
   });
@@ -206,6 +217,13 @@ export default function Workbench() {
               <Field label="To"><Input type="date" className="bg-slate-950 border-slate-700" value={to} onChange={(e) => setTo(e.target.value)} /></Field>
             </div>
             <Field label="Starting money ($)"><Input type="number" className="bg-slate-950 border-slate-700" value={equity} onChange={(e) => setEquity(e.target.value)} /></Field>
+            <div className="flex flex-wrap gap-1">
+              {COST_PRESETS.map((p) => (
+                <button key={p.label} type="button" title={p.hint}
+                  className={`rounded border px-2 py-0.5 text-xs ${Number(costs.feePct) === p.feePct && Number(costs.slipPct) === p.slipPct ? "border-sky-500 bg-sky-950 text-sky-200" : "border-slate-700 bg-slate-900 text-slate-300 hover:border-slate-500"}`}
+                  onClick={() => setCosts({ feePct: p.feePct, slipPct: p.slipPct })}>{p.label}</button>
+              ))}
+            </div>
             <div className="grid grid-cols-2 gap-3">
               <Field label="Fee per trade (%)"><Input type="number" step="0.01" className="bg-slate-950 border-slate-700" value={costs.feePct} onChange={(e) => setCosts((c) => ({ ...c, feePct: e.target.value }))} /></Field>
               <Field label="Slippage (%)"><Input type="number" step="0.01" className="bg-slate-950 border-slate-700" value={costs.slipPct} onChange={(e) => setCosts((c) => ({ ...c, slipPct: e.target.value }))} /></Field>
@@ -219,12 +237,13 @@ export default function Workbench() {
                 <Field label="Drawdown floor (%)"><Input type="number" step="5" className="bg-slate-950 border-slate-700" value={risk.floorPct} onChange={(e) => setRisk((r) => ({ ...r, floorPct: e.target.value }))} /></Field>
                 <Field label="Daily loss stop (%)"><Input type="number" step="1" className="bg-slate-950 border-slate-700" value={risk.dailyLossPct} onChange={(e) => setRisk((r) => ({ ...r, dailyLossPct: e.target.value }))} /></Field>
                 <Field label="Max order ($)"><Input type="number" step="10" className="bg-slate-950 border-slate-700" value={risk.maxOrderUsd} onChange={(e) => setRisk((r) => ({ ...r, maxOrderUsd: e.target.value }))} /></Field>
+                <Field label="Time exit (bars)" hint={`Sell after this many ${tf} bars if nothing else has`}><Input type="number" step="1" min="0" className="bg-slate-950 border-slate-700" value={risk.maxHoldBars} onChange={(e) => setRisk((r) => ({ ...r, maxHoldBars: e.target.value }))} /></Field>
               </div>
             </div>
             <Button className="w-full" onClick={() => run.mutate()} disabled={run.isPending || !strategy}>
               <Play className="mr-2 h-4 w-4" />{run.isPending ? "Running…" : "Run backtest"}
             </Button>
-            {run.isPending && <p className="text-xs text-slate-400">The first run on a coin and timeframe downloads its price history, which can take a minute on 15m bars. Later runs use the saved copy.</p>}
+            {run.isPending && <p className="text-xs text-slate-400">The first run on a coin and timeframe downloads its price history, which can take a minute on 15m bars and a few minutes on 5m. Later runs use the saved copy.</p>}
             {run.error && <div className="rounded-md border border-red-800 bg-red-950/40 p-2 text-sm text-red-300">{errText(run.error)}</div>}
           </CardContent>
         </Card>
@@ -256,6 +275,9 @@ export default function Workbench() {
                     {s.stopLosses + s.takeProfits > 0 && ` Stops hit: ${s.stopLosses}, take-profits: ${s.takeProfits}.`}
                     {s.floorHit && ` Drawdown floor hit on ${format(s.floorHit, "d MMM yyyy")}; trading stopped.`}
                     {s.dailyStops > 0 && ` Daily loss stop hit ${s.dailyStops} time${s.dailyStops === 1 ? "" : "s"}.`}
+                    {s.timeExits > 0 && ` Time exits: ${s.timeExits}.`}
+                    {s.closedTrades > 0 && ` Average per trade ${pct(s.avgTradePct)} after costs.`}
+                    {current.costs && ` Costs: ${costLabel(current.costs)}.`}
                   </div>
                   <div className="h-64">
                     <ResponsiveContainer width="100%" height="100%">

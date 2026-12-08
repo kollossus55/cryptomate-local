@@ -6,7 +6,7 @@
  *
  * A strategy is a plain object made by defineV7Strategy:
  *   id, name, family, description
- *   timeframes        which of 15m, 1h, 4h, 1d it may run on
+ *   timeframes        which of 5m, 15m, 1h, 4h, 1d it may run on
  *   params            { key: { label, type: 'int'|'number'|'bool'|'symbols', default, min, max, step } }
  *   extraSymbols(p)   symbols it reads but does not trade (e.g. a BTC trend filter)
  *   prepare(bars, p, ctx)  causal indicator arrays, computed once per run
@@ -161,7 +161,7 @@ export const INDICATORS = Object.freeze({ sma, ema, emaFinite, rsi, atr, priorMa
 // ---------- definition ----------
 
 export const DEFAULT_SYMBOLS = Object.freeze(['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT', 'BNBUSDT', 'DOGEUSDT', 'ADAUSDT', 'LINKUSDT', 'AVAXUSDT', 'LTCUSDT']);
-const TFS = ['15m', '1h', '4h', '1d'];
+const TFS = ['5m', '15m', '1h', '4h', '1d'];
 const PARAM_TYPES = new Set(['int', 'number', 'bool', 'symbols']);
 
 export function defineV7Strategy(s) {
@@ -254,6 +254,28 @@ function prepareFilter(bars, p) {
   if (!p.useFilter || !bars.has(s)) return null;
   const c = closesOf(bars.get(s));
   return { c, ma: sma(c, p.filterLen) };
+}
+
+/**
+ * Session VWAP that restarts at each UTC midnight: the volume-weighted average of the
+ * typical price (high + low + close) / 3 since the day began, and how many bars into the
+ * day each bar is (0 = the day's first bar).
+ */
+export function sessionVwap(bars) {
+  const n = bars.length;
+  const vwap = new Float64Array(n).fill(NaN), barOfDay = new Int32Array(n);
+  let day = null, pv = 0, vol = 0, count = 0;
+  for (let i = 0; i < n; i++) {
+    const b = bars[i];
+    const d = Math.floor(b.t / 86400000);
+    if (d !== day) { day = d; pv = 0; vol = 0; count = 0; }
+    const tp = (b.h + b.l + b.c) / 3;
+    const v = b.v > 0 ? b.v : 0;
+    pv += tp * v; vol += v;
+    vwap[i] = vol > 0 ? pv / vol : tp;
+    barOfDay[i] = count++;
+  }
+  return { vwap, barOfDay };
 }
 
 // ---------- SP500-AI composite votes ----------
@@ -695,6 +717,69 @@ export const V7_STRATEGIES = Object.freeze([
         return ctx.held(s) ? votes >= keep : votes >= need;
       });
     },
+  }),
+  defineV7Strategy({
+    id: 'rsi2_dip',
+    name: 'Scalp: RSI(2) dip in an uptrend',
+    family: 'Scalping',
+    description: 'Buys after a sharp short drop (a very low 2-bar RSI) while the price is above its long average, and sells on the first bounce (RSI back above the sell level). Short holds, many trades: fees decide whether it works. Pair it with a stop-loss and a time exit.',
+    defaultTimeframe: '15m',
+    params: {
+      symbols: { label: 'Coins', type: 'symbols', default: ['BTCUSDT', 'ETHUSDT'] },
+      rsiLen: { label: 'RSI length (bars)', type: 'int', default: 2, min: 2, max: 10, step: 1 },
+      buyBelow: { label: 'Buy when RSI is below', type: 'number', default: 10, min: 1, max: 40, step: 1 },
+      sellAbove: { label: 'Sell when RSI is above', type: 'number', default: 70, min: 40, max: 99, step: 5 },
+      useTrend: { label: 'Only buy above the long average', type: 'bool', default: true },
+      trendLen: { label: 'Long average (bars)', type: 'int', default: 200, min: 10, max: 1000, step: 10 },
+    },
+    prepare: (bars, p) => perSymbol(bars, p, (b) => { const c = closesOf(b); return { c, r: rsi(c, p.rsiLen), ma: sma(c, p.trendLen) }; }),
+    decide: (ctx) => equalWeight(ctx, (s, i) => {
+      const x = ctx.prep[s], p = ctx.params;
+      if (ctx.held(s)) return !(x.r[i] > p.sellAbove);
+      return (!p.useTrend || x.c[i] > x.ma[i]) && x.r[i] < p.buyBelow;
+    }),
+  }),
+  defineV7Strategy({
+    id: 'bb_snap',
+    name: 'Scalp: Bollinger snap-back',
+    family: 'Scalping',
+    description: 'Waits for a close below the lower Bollinger band, then buys on the next close back inside the band (the snap-back), and sells at the middle band. Differs from "below the lower band", which buys while still outside. Optionally only above the long average.',
+    defaultTimeframe: '15m',
+    params: {
+      symbols: { label: 'Coins', type: 'symbols', default: ['BTCUSDT', 'ETHUSDT'] },
+      len: { label: 'Band length (bars)', type: 'int', default: 20, min: 5, max: 100, step: 5 },
+      width: { label: 'Band width (std devs)', type: 'number', default: 2, min: 0.5, max: 4, step: 0.25 },
+      useTrend: { label: 'Only buy above the long average', type: 'bool', default: false },
+      trendLen: { label: 'Long average (bars)', type: 'int', default: 200, min: 10, max: 1000, step: 10 },
+    },
+    prepare: (bars, p) => perSymbol(bars, p, (b) => { const c = closesOf(b); return { c, mid: sma(c, p.len), sd: rollingStd(c, p.len), ma: sma(c, p.trendLen) }; }),
+    decide: (ctx) => equalWeight(ctx, (s, i) => {
+      const x = ctx.prep[s], p = ctx.params;
+      if (ctx.held(s)) return x.c[i] < x.mid[i];
+      if (i < 1) return false;
+      const lowerNow = x.mid[i] - p.width * x.sd[i], lowerPrev = x.mid[i - 1] - p.width * x.sd[i - 1];
+      return x.c[i - 1] < lowerPrev && x.c[i] > lowerNow && x.c[i] < x.mid[i] && (!p.useTrend || x.c[i] > x.ma[i]);
+    }),
+  }),
+  defineV7Strategy({
+    id: 'vwap_reversion',
+    name: 'Scalp: back to the day\'s VWAP',
+    family: 'Scalping',
+    description: 'VWAP is the volume-weighted average price since midnight UTC. Buys when the price stretches a set % below it and sells when it gets back to it (or a set % above). Skips the first bars of each day, when VWAP has little volume behind it. Intraday timeframes only.',
+    timeframes: ['5m', '15m', '1h'],
+    defaultTimeframe: '15m',
+    params: {
+      symbols: { label: 'Coins', type: 'symbols', default: ['BTCUSDT', 'ETHUSDT'] },
+      dev: { label: 'Buy this far below VWAP (%)', type: 'number', default: 1, min: 0.1, max: 10, step: 0.1 },
+      exitAt: { label: 'Sell at VWAP plus (%)', type: 'number', default: 0, min: -5, max: 5, step: 0.1 },
+      skipBars: { label: 'Skip the first bars of each day', type: 'int', default: 12, min: 0, max: 100, step: 1 },
+    },
+    prepare: (bars, p) => perSymbol(bars, p, (b) => ({ c: closesOf(b), ...sessionVwap(b) })),
+    decide: (ctx) => equalWeight(ctx, (s, i) => {
+      const x = ctx.prep[s], p = ctx.params;
+      if (ctx.held(s)) return x.c[i] < x.vwap[i] * (1 + p.exitAt / 100);
+      return x.barOfDay[i] >= p.skipBars && x.c[i] < x.vwap[i] * (1 - p.dev / 100);
+    }),
   }),
   defineV7Strategy({
     id: 'rsi_momentum',

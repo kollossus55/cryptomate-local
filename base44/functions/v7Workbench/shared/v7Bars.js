@@ -17,14 +17,14 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from '
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const V7_TIMEFRAMES = Object.freeze(['15m', '1h', '4h', '1d']);
-export const TF_MS = Object.freeze({ '15m': 900000, '1h': 3600000, '4h': 14400000, '1d': 86400000 });
+export const V7_TIMEFRAMES = Object.freeze(['5m', '15m', '1h', '4h', '1d']);
+export const TF_MS = Object.freeze({ '5m': 300000, '15m': 900000, '1h': 3600000, '4h': 14400000, '1d': 86400000 });
 /** Bars per year, for annualising: crypto trades every hour of every day. */
 export const PERIODS_PER_YEAR = Object.freeze(Object.fromEntries(
   Object.entries(TF_MS).map(([tf, ms]) => [tf, Math.round((365 * 86400000) / ms)]),
 ));
 /** How far back a first fetch goes, per timeframe. Enough for a useful backtest, small enough to cache. */
-export const DEFAULT_HISTORY_DAYS = Object.freeze({ '15m': 730, '1h': 1460, '4h': 2190, '1d': 2920 });
+export const DEFAULT_HISTORY_DAYS = Object.freeze({ '5m': 365, '15m': 730, '1h': 1460, '4h': 2190, '1d': 2920 });
 
 export const BAR_VENUES = Object.freeze(['binance', 'okx']);
 
@@ -104,8 +104,8 @@ async function getJson(fetchFn, url) {
   return res.json();
 }
 
-const BINANCE_TF = { '15m': '15m', '1h': '1h', '4h': '4h', '1d': '1d' };
-const OKX_TF = { '15m': '15m', '1h': '1H', '4h': '4Hutc', '1d': '1Dutc' };
+const BINANCE_TF = { '5m': '5m', '15m': '15m', '1h': '1h', '4h': '4h', '1d': '1d' };
+const OKX_TF = { '5m': '5m', '15m': '15m', '1h': '1H', '4h': '4Hutc', '1d': '1Dutc' };
 
 /** Binance spot klines from `start`, oldest first, 1000 per page. */
 async function fetchBinance(symbol, tf, start, now, fetchFn) {

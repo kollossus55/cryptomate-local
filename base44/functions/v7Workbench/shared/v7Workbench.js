@@ -92,7 +92,7 @@ export async function backtestAction(body, { now = Date.now(), fetchFn } = {}) {
   const s = result.summary;
   const id = newRunId(strategy.id, now);
   const trial = {
-    ts: now, id, strategyId: strategy.id, tf, params, risk, from: s.from, to: s.to, venue,
+    ts: now, id, strategyId: strategy.id, tf, params, risk, costs, from: s.from, to: s.to, venue,
     sharpe: Number.isFinite(s.sharpe) ? s.sharpe : null, periodsPerYear: s.periodsPerYear,
     totalReturn: s.totalReturn, maxDrawdown: s.maxDrawdown, closedTrades: s.closedTrades,
   };

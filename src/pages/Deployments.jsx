@@ -61,7 +61,7 @@ function Detail({ id, onClose }) {
               {d.params.symbols.map(coin).join(", ")} · fee {(d.feePct * 100).toFixed(2)}% · started {format(d.createdAt, "d MMM yyyy HH:mm")} · {d.decisions} decisions{d.missedBars ? `, ${d.missedBars} bars missed while the app was off` : ""}
             </p>
             <p className="text-xs text-slate-500">
-              Risk: stop-loss {d.risk.stopLossPct ? plain(d.risk.stopLossPct) : "off"}, take-profit {d.risk.takeProfitPct ? plain(d.risk.takeProfitPct) : "off"}, max per coin {plain(d.risk.maxPositionPct, 0)}, drawdown floor {d.risk.floorPct ? plain(d.risk.floorPct, 0) : "off"}, daily loss stop {d.risk.dailyLossPct ? plain(d.risk.dailyLossPct) : "off"}, max order {d.risk.maxOrderUsd ? money(d.risk.maxOrderUsd, 0) : "off"}{d.haltedDay ? ` · daily stop hit ${d.haltedDay}` : ""} · <Link className="text-sky-400 underline" to={createPageUrl("Safety")}>edit limits</Link>
+              Risk: stop-loss {d.risk.stopLossPct ? plain(d.risk.stopLossPct) : "off"}, take-profit {d.risk.takeProfitPct ? plain(d.risk.takeProfitPct) : "off"}, max per coin {plain(d.risk.maxPositionPct, 0)}, drawdown floor {d.risk.floorPct ? plain(d.risk.floorPct, 0) : "off"}, daily loss stop {d.risk.dailyLossPct ? plain(d.risk.dailyLossPct) : "off"}, max order {d.risk.maxOrderUsd ? money(d.risk.maxOrderUsd, 0) : "off"}, time exit {d.risk.maxHoldBars ? `${d.risk.maxHoldBars} bars` : "off"}{d.haltedDay ? ` · daily stop hit ${d.haltedDay}` : ""} · <Link className="text-sky-400 underline" to={createPageUrl("Safety")}>edit limits</Link>
             </p>
           </div>
           <Button size="sm" variant="ghost" onClick={onClose}>Close</Button>
