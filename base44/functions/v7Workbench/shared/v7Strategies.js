@@ -7,7 +7,9 @@
  * A strategy is a plain object made by defineV7Strategy:
  *   id, name, family, description
  *   timeframes        which of 5m, 15m, 1h, 4h, 1d it may run on
- *   params            { key: { label, type: 'int'|'number'|'bool'|'symbols', default, min, max, step } }
+ *   params            { key: { label, type: 'int'|'number'|'bool'|'symbols', default, min, max, step, when? } }
+ *                     when: the bool param that switches this one on; while it is off the setting
+ *                     has no effect, so the form hides it and the scorecard does not nudge it
  *   extraSymbols(p)   symbols it reads but does not trade (e.g. a BTC trend filter)
  *   prepare(bars, p, ctx)  causal indicator arrays, computed once per run
  *   decide(ctx)       target weights { SYMBOL: 0..1 } at a bar's close, or null to keep
@@ -245,8 +247,8 @@ function filterOk(ctx) {
 
 const FILTER_PARAMS = {
   useFilter: { label: 'Only when the filter coin is above its average', type: 'bool', default: false },
-  filterSymbol: { label: 'Filter coin', type: 'symbols', default: ['BTCUSDT'] },
-  filterLen: { label: 'Filter average length (bars)', type: 'int', default: 200, min: 10, max: 400, step: 25 },
+  filterSymbol: { label: 'Filter coin', type: 'symbols', default: ['BTCUSDT'], when: 'useFilter' },
+  filterLen: { label: 'Filter average length (bars)', type: 'int', default: 200, min: 10, max: 400, step: 25, when: 'useFilter' },
 };
 
 function prepareFilter(bars, p) {
@@ -695,26 +697,44 @@ export const V7_STRATEGIES = Object.freeze([
     id: 'sp500ai_composite',
     name: 'SP500-AI composite: six indicators vote',
     family: 'Composite',
-    description: 'The old auto-trader\'s SP500-AI signal. Six indicators each vote bullish or not: Heikin Ashi, SSL channel, CMO, RSI, TMO and money flow. Buys a coin when at least the "buy" number agree, and sells when fewer than the "sell" number still do. Equal weight per coin. Earlier study (Nov 2026): the daily "all 6 to buy, sell under 3" version made +16.8% from 2021 to 2026 when picked fairly, against +67.8% for holding BTC; 4h and 1h versions lost most of their money to fees and false signals.',
+    description: 'The old auto-trader\'s SP500-AI signal. Six indicators each vote bullish or not: Heikin Ashi, SSL channel, CMO, RSI, TMO and money flow. Buys a coin when at least the "buy" number agree, and sells when fewer than the "sell" number still do. Equal weight per coin. Optional: a market trend filter (no new buys while the filter coin is below its average) and a volatility stop (sell when the close falls a multiple of the ATR below the recent high), both off by default. Earlier study (Nov 2026): the daily "all 6 to buy, sell under 3" version made +16.8% from 2021 to 2026 when picked fairly, against +67.8% for holding BTC; 4h and 1h versions lost most of their money to fees and false signals.',
     params: {
       symbols: { label: 'Coins', type: 'symbols', default: DEFAULT_SYMBOLS },
       enter: { label: 'Buy when at least this many agree', type: 'int', default: 6, min: 1, max: 6, step: 1 },
       exitBelow: { label: 'Sell when fewer than this many agree', type: 'int', default: 3, min: 1, max: 6, step: 1 },
       ...Object.fromEntries(COMPOSITE_MEMBERS.map((k) => [`use_${k}`, { label: `Vote: ${COMPOSITE_NAMES[k]}`, type: 'bool', default: true }])),
+      ...FILTER_PARAMS,
+      useAtrStop: { label: 'Volatility stop: sell on a fall of N x ATR from the recent high', type: 'bool', default: false },
+      atrLen: { label: 'ATR length (bars)', type: 'int', default: 14, min: 2, max: 100, step: 1, when: 'useAtrStop' },
+      atrTrail: { label: 'Recent high over (bars)', type: 'int', default: 22, min: 3, max: 200, step: 1, when: 'useAtrStop' },
+      atrMult: { label: 'Stop distance (x ATR)', type: 'number', default: 3, min: 0.5, max: 10, step: 0.5, when: 'useAtrStop' },
     },
-    prepare: (bars, p) => perSymbol(bars, p, (b) => compositeVoteSeries(b)),
+    extraSymbols: (p) => (p.useFilter ? p.filterSymbol : []),
+    prepare: (bars, p) => ({
+      ...perSymbol(bars, p, (b) => {
+        const v = compositeVoteSeries(b);
+        if (!p.useAtrStop) return v;
+        const c = closesOf(b), h = highsOf(b);
+        return { ...v, c, h, hh: priorMax(h, Math.max(1, p.atrTrail - 1)), a: atr(h, lowsOf(b), c, p.atrLen) };
+      }),
+      filter: prepareFilter(bars, p),
+    }),
     decide: (ctx) => {
       const p = ctx.params;
       let members = COMPOSITE_MEMBERS.filter((k) => p[`use_${k}`]);
       if (!members.length) members = COMPOSITE_MEMBERS; // all off means all on, as in the original
       const need = Math.min(p.enter, members.length);
       const keep = Math.min(p.exitBelow, members.length);
+      const ok = filterOk(ctx);
       return equalWeight(ctx, (s, i) => {
         if (i < COMPOSITE_WARMUP) return false;
         const x = ctx.prep[s];
         let votes = 0;
         for (const k of members) votes += x[k][i];
-        return ctx.held(s) ? votes >= keep : votes >= need;
+        if (!ctx.held(s)) return ok && votes >= need;
+        // Volatility stop: the close a multiple of ATR below the highest high of the last atrTrail bars.
+        if (p.useAtrStop && x.c[i] < Math.max(x.hh[i], x.h[i]) - p.atrMult * x.a[i]) return false;
+        return votes >= keep;
       });
     },
   }),
@@ -730,7 +750,7 @@ export const V7_STRATEGIES = Object.freeze([
       buyBelow: { label: 'Buy when RSI is below', type: 'number', default: 10, min: 1, max: 40, step: 1 },
       sellAbove: { label: 'Sell when RSI is above', type: 'number', default: 70, min: 40, max: 99, step: 5 },
       useTrend: { label: 'Only buy above the long average', type: 'bool', default: true },
-      trendLen: { label: 'Long average (bars)', type: 'int', default: 200, min: 10, max: 1000, step: 10 },
+      trendLen: { label: 'Long average (bars)', type: 'int', default: 200, min: 10, max: 1000, step: 10, when: 'useTrend' },
     },
     prepare: (bars, p) => perSymbol(bars, p, (b) => { const c = closesOf(b); return { c, r: rsi(c, p.rsiLen), ma: sma(c, p.trendLen) }; }),
     decide: (ctx) => equalWeight(ctx, (s, i) => {
@@ -750,7 +770,7 @@ export const V7_STRATEGIES = Object.freeze([
       len: { label: 'Band length (bars)', type: 'int', default: 20, min: 5, max: 100, step: 5 },
       width: { label: 'Band width (std devs)', type: 'number', default: 2, min: 0.5, max: 4, step: 0.25 },
       useTrend: { label: 'Only buy above the long average', type: 'bool', default: false },
-      trendLen: { label: 'Long average (bars)', type: 'int', default: 200, min: 10, max: 1000, step: 10 },
+      trendLen: { label: 'Long average (bars)', type: 'int', default: 200, min: 10, max: 1000, step: 10, when: 'useTrend' },
     },
     prepare: (bars, p) => perSymbol(bars, p, (b) => { const c = closesOf(b); return { c, mid: sma(c, p.len), sd: rollingStd(c, p.len), ma: sma(c, p.trendLen) }; }),
     decide: (ctx) => equalWeight(ctx, (s, i) => {

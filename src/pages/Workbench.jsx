@@ -209,7 +209,7 @@ export default function Workbench() {
                 {(strategy?.timeframes || []).map((x) => <option key={x} value={x}>{x}</option>)}
               </select>
             </Field>
-            {strategy && Object.entries(strategy.params).map(([k, spec]) => (
+            {strategy && Object.entries(strategy.params).filter(([, spec]) => !spec.when || params[spec.when]).map(([k, spec]) => (
               <ParamInput key={k} spec={spec} value={params[k] ?? ""} onChange={(v) => setParams((p) => ({ ...p, [k]: v }))} />
             ))}
             <div className="grid grid-cols-2 gap-3">

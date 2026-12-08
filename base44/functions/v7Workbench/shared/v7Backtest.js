@@ -340,6 +340,7 @@ export function neighbours(strategy, params, limit = 8) {
   const out = [];
   for (const [k, p] of Object.entries(strategy.params)) {
     if ((p.type !== 'int' && p.type !== 'number') || !(p.step > 0)) continue;
+    if (p.when && !params[p.when]) continue; // switched off: nudging it changes nothing
     for (const dir of [-1, 1]) {
       const v = +(params[k] + dir * p.step).toFixed(6);
       if (v < p.min || v > p.max) continue;

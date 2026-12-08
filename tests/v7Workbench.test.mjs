@@ -852,6 +852,63 @@ test('time exit: live deployments time out on the same bar as the backtest', () 
   }
 }));
 
+
+// ---------- composite: trend filter and volatility stop ----------
+
+test('composite: trend filter blocks new buys below the average; volatility stop sells on a fall', () => {
+  const g = getV7Strategy('sp500ai_composite');
+  const votes = Object.fromEntries(COMPOSITE_MEMBERS.map((k) => [k, new Uint8Array(30).fill(1)]));
+  const base = { BTCUSDT: votes };
+  const ctx = (params, prep, held = false) => ({ step: 0, params, prep, idx: () => 25, held: () => held, weight: () => 0 });
+  // Filter on, filter coin below its average: no buy; above: buy.
+  const pf = resolveParams(g, { symbols: 'BTC', useFilter: true, filterSymbol: 'BTC' });
+  const below = { ...base, filter: { c: Array(30).fill(90), ma: Array(30).fill(100) } };
+  const above = { ...base, filter: { c: Array(30).fill(110), ma: Array(30).fill(100) } };
+  assert.strictEqual(g.decide(ctx(pf, below)).BTCUSDT, 0);
+  assert.strictEqual(g.decide(ctx(pf, above)).BTCUSDT, 1);
+  assert.strictEqual(g.decide(ctx(pf, below, true)).BTCUSDT, 1, 'the filter never forces a sell');
+  // Volatility stop on: all six still agree, but the close is 3.5 ATR under the recent high.
+  const ps = resolveParams(g, { symbols: 'BTC', useAtrStop: true, atrMult: 3 });
+  const mk = (close) => ({ BTCUSDT: { ...votes, c: Array(30).fill(close), h: Array(30).fill(close), hh: Array(30).fill(100), a: Array(30).fill(2) } });
+  assert.strictEqual(g.decide(ctx(ps, mk(93), true)).BTCUSDT, 0, 'stopped out');
+  assert.strictEqual(g.decide(ctx(ps, mk(95), true)).BTCUSDT, 1, 'within 3 ATR: kept');
+});
+
+test('scorecard neighbours skip settings that are switched off', () => {
+  const g = getV7Strategy('sp500ai_composite');
+  const off = neighbours(g, resolveParams(g, { symbols: 'BTC' }), 50).map((x) => x.__changed.split(' ')[0]);
+  assert.ok(!off.some((k) => ['filterLen', 'atrLen', 'atrTrail', 'atrMult'].includes(k)), off.join(','));
+  const on = neighbours(g, resolveParams(g, { symbols: 'BTC', useAtrStop: true, useFilter: true }), 50).map((x) => x.__changed.split(' ')[0]);
+  assert.ok(on.includes('atrMult') && on.includes('filterLen'));
+});
+
+test('composite with filter and volatility stop: live decisions match the backtest bar for bar', () => inTemp(async () => {
+  const ms = TF_MS['1d'];
+  const t0 = Date.UTC(2022, 0, 1);
+  const closes = wave(900, 100, 0.35, 90, 0.0005);
+  const fake = fakeBinance(closes, { t0, ms });
+  const g = getV7Strategy('sp500ai_composite');
+  const params = resolveParams(g, { symbols: 'BTC', enter: 5, exitBelow: 4, useFilter: true, filterSymbol: 'BTC', filterLen: 50, useAtrStop: true, atrMult: 1.5 });
+  const prices = { BTCUSDT: 0 };
+  const hub = { async ticker(sym) { return { price: prices[sym] }; }, async book(sym) { const q = prices[sym]; return { bids: [[q, 1e12]], asks: [[q, 1e12]] }; } };
+  const d = newDeployment({ strategyId: g.id, params, tf: '1d', venue: 'binance', capital: 1000, feePct: 0, now: t0 });
+  const live = [];
+  const startBar = 400;
+  for (let i = startBar; i < 899; i++) {
+    prices.BTCUSDT = closes[i];
+    const before = d.recentFills.length;
+    await tickDeployment(d, { hub, now: t0 + (i + 1) * ms + 30_000, fetchFn: fake.fn });
+    for (const f of d.recentFills.slice(before)) live.push(`${i}:${f.side}`);
+  }
+  const bt = runBacktest({ strategy: g, params, bars: new Map([['BTCUSDT', bars(closes, { t0, ms })]]), tf: '1d', from: t0 + startBar * ms, costs: NO_COST });
+  const fromBt = bt.fills.map((f) => `${Math.round((f.t - t0) / ms) - 1}:${f.side}`);
+  assert.ok(live.length >= 4, `only ${live.length} fills`);
+  assert.deepStrictEqual(live, fromBt);
+  // The stop changes the trades compared with the plain version.
+  const plain = runBacktest({ strategy: g, params: resolveParams(g, { symbols: 'BTC', enter: 5, exitBelow: 4 }), bars: new Map([['BTCUSDT', bars(closes, { t0, ms })]]), tf: '1d', from: t0 + startBar * ms, costs: NO_COST });
+  assert.notDeepStrictEqual(plain.fills.map((f) => f.t), bt.fills.map((f) => f.t));
+}));
+
 for (const p of pending) await p();
 console.log(`\n${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
